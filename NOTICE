@@ -1,0 +1,7 @@
+Phontrol
+Copyright 2026 Phontrol Contributors
+
+This product includes design concepts inspired by DIYgod/pinky
+(https://github.com/DIYgod/pinky), licensed under the Apache License, Version 2.0,
+including its compact `[ref] role "label" @x,y` screen representation, monotonic
+reference identity table, and `+`/`-`/`~` screen diff format.
