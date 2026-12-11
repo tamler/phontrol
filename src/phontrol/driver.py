@@ -508,6 +508,372 @@ class PhoneDriver:
             "duration_ms": duration_ms,
         }
 
+    def tap_text(
+        self,
+        query: str,
+        exact: bool = False,
+        ocr_mode: str = "off",
+        index: int | None = None,
+        long_ms: int | None = None,
+        double: bool = False,
+    ) -> dict[str, Any]:
+        """Find text in live UI tree (and optional OCR), fail closed if ambiguous, and tap."""
+        needle = query.strip()
+        if not needle:
+            raise ValidationError("invalid_query", "Text query cannot be empty.")
+        if index is not None and index < 0:
+            raise ValidationError("invalid_index", "--index must be >= 0.")
+
+        def _matches(label: str) -> bool:
+            if exact:
+                return label.strip().lower() == needle.lower()
+            return needle.lower() in label.lower()
+
+        initial_ocr = "on" if ocr_mode == "on" else "off"
+        snap, _, _ = self._capture_snapshot_once(ocr_mode=initial_ocr, timeout=15.0)
+        if snap.capture_uncertain:
+            raise PhontrolError("capture_uncertain", "Display changed mid-capture during tap-text.")
+
+        def _collect_candidates(s: ScreenSnapshot) -> list[Element]:
+            disabled_rects = [e.bounds for e in s.elements if "disabled" in e.states and not e.bounds.empty]
+            tree_hits = [
+                e for e in s.elements if not e.bounds.empty and "disabled" not in e.states and _matches(e.label)
+            ]
+            ocr_hits: list[Element] = []
+            for oelem in s.ocr_elements:
+                if oelem.bounds.empty or not _matches(oelem.label):
+                    continue
+                if any(oelem.bounds.intersects(t.bounds) for t in tree_hits):
+                    continue
+                if any(oelem.bounds.intersects(drect) for drect in disabled_rects):
+                    continue
+                ocr_hits.append(oelem)
+            combined = [*tree_hits, *ocr_hits]
+            combined.sort(key=lambda e: (e.bounds.cy // 16, e.bounds.cx, 0 if e.source == "tree" else 1))
+            return combined
+
+        candidates = _collect_candidates(snap)
+        if not candidates and ocr_mode == "fallback":
+            snap, _, _ = self._capture_snapshot_once(ocr_mode="on", timeout=15.0)
+            if snap.capture_uncertain:
+                raise PhontrolError("capture_uncertain", "Display changed mid-capture during tap-text OCR fallback.")
+            candidates = _collect_candidates(snap)
+
+        if not candidates:
+            raise ValidationError("not_found", f"No enabled element matched text {query!r}.")
+
+        if len(candidates) > 1 and index is None:
+            summary = "; ".join(
+                f"[{i}] ({c.source}) {c.label!r} @{c.bounds.cx},{c.bounds.cy}" for i, c in enumerate(candidates[:10])
+            )
+            raise ValidationError(
+                "ambiguous_match",
+                f"Matched {len(candidates)} elements for {query!r}. Re-run with --index N: {summary}",
+            )
+
+        chosen_idx = 0 if index is None else index
+        if chosen_idx >= len(candidates):
+            raise ValidationError(
+                "invalid_index",
+                f"--index {chosen_idx} out of range (matched {len(candidates)} elements).",
+            )
+        chosen = candidates[chosen_idx]
+
+        after = self.adb.screen_meta(self.device.serial, timeout=5.0)
+        if (
+            after["app_pkg"] != snap.app_pkg
+            or after["rotation"] != snap.rotation
+            or (snap.focus_window and after["focus_window"] and after["focus_window"] != snap.focus_window)
+        ):
+            raise StaleRefError("Display context changed between text match and tap; zero input sent.")
+
+        x, y = chosen.bounds.cx, chosen.bounds.cy
+        if long_ms is not None:
+            if long_ms < 50:
+                raise ValidationError("invalid_duration", "--long must be >= 50 ms.")
+            self.adb.shell_args(self.device.serial, ["input", "swipe", str(x), str(y), str(x), str(y), str(long_ms)])
+        elif double:
+            self.adb.shell_args(self.device.serial, ["input", "tap", str(x), str(y)])
+            time.sleep(0.08)
+            self.adb.shell_args(self.device.serial, ["input", "tap", str(x), str(y)])
+        else:
+            self.adb.shell_args(self.device.serial, ["input", "tap", str(x), str(y)])
+
+        return {
+            "query": query,
+            "matched_label": chosen.label,
+            "source": chosen.source,
+            "index": chosen_idx,
+            "total_matches": len(candidates),
+            "x": x,
+            "y": y,
+        }
+
+    def read_list(
+        self,
+        direction: str = "down",
+        max_screens: int = 5,
+        max_items: int = 200,
+        distance: float = 0.6,
+        settle_ms: int = 450,
+    ) -> dict[str, Any]:
+        """Scroll a list container and collect deduplicated items using page-overlap alignment."""
+        if direction not in ("down", "up"):
+            raise ValidationError("invalid_direction", "read-list --direction must be 'down' or 'up'.")
+        if not (1 <= max_screens <= 20):
+            raise ValidationError("invalid_max_screens", "--max-screens must be between 1 and 20.")
+        if not (1 <= max_items <= 1000):
+            raise ValidationError("invalid_max_items", "--max-items must be between 1 and 1000.")
+        if not (0.1 <= distance <= 0.9):
+            raise ValidationError("invalid_distance", "--distance must be between 0.1 and 0.9.")
+
+        collected: list[str] = []
+        pages_read = 0
+        start_pkg: str | None = None
+        start_rot: int | None = None
+        prev_page: list[str] | None = None
+        stopped_reason = "max_screens"
+        truncated = False
+
+        for page_idx in range(max_screens):
+            snap, _, _ = self._capture_snapshot_once(ocr_mode="off", timeout=12.0)
+            if snap.capture_uncertain:
+                snap, _, _ = self._capture_snapshot_once(ocr_mode="off", timeout=12.0)
+            if snap.capture_uncertain:
+                stopped_reason = "capture_uncertain"
+                break
+            if start_pkg is None:
+                start_pkg = snap.app_pkg
+                start_rot = snap.rotation
+            elif snap.app_pkg != start_pkg or snap.rotation != start_rot:
+                stopped_reason = "app_changed"
+                break
+
+            pages_read += 1
+            scrollables = [e.bounds for e in snap.elements if "scrollable" in e.states and not e.bounds.empty]
+            target_box = max(scrollables, key=lambda r: r.w * r.h) if scrollables else None
+
+            if target_box is not None:
+                # Scope labels to elements whose center lies inside the target scrollable container.
+                page_labels = [
+                    e.label
+                    for e in snap.elements
+                    if e.label
+                    and e.source == "tree"
+                    and not e.bounds.empty
+                    and target_box.x < e.bounds.cx < target_box.x + target_box.w
+                    and target_box.y < e.bounds.cy < target_box.y + target_box.h
+                ]
+            else:
+                page_labels = [e.label for e in snap.elements if e.label and e.source == "tree"]
+
+            if prev_page is None:
+                new_items = page_labels
+                insert_front = False
+            else:
+                if page_labels == prev_page:
+                    stopped_reason = "no_progress"
+                    break
+                max_ov = min(len(prev_page), len(page_labels))
+                overlap = 0
+                if direction == "down":
+                    for k in range(max_ov, 0, -1):
+                        if prev_page[-k:] == page_labels[:k]:
+                            overlap = k
+                            break
+                    new_items = page_labels[overlap:]
+                    insert_front = False
+                else:
+                    # Scrolling up exposes earlier items above prev_page's prefix.
+                    for k in range(max_ov, 0, -1):
+                        if page_labels[-k:] == prev_page[:k]:
+                            overlap = k
+                            break
+                    new_items = page_labels[: len(page_labels) - overlap]
+                    insert_front = True
+                if not new_items:
+                    stopped_reason = "no_progress"
+                    break
+
+            if insert_front:
+                room = max_items - len(collected)
+                if room <= 0:
+                    truncated = True
+                    stopped_reason = "max_items"
+                    break
+                if len(new_items) > room:
+                    collected = [*new_items[-room:], *collected]
+                    truncated = True
+                    stopped_reason = "max_items"
+                    break
+                collected = [*new_items, *collected]
+            else:
+                for item in new_items:
+                    if len(collected) >= max_items:
+                        truncated = True
+                        stopped_reason = "max_items"
+                        break
+                    collected.append(item)
+                if truncated:
+                    break
+            if len(collected) >= max_items:
+                truncated = True
+                stopped_reason = "max_items"
+                break
+
+            prev_page = page_labels
+            if page_idx + 1 >= max_screens:
+                break
+
+            pre_meta = self.adb.screen_meta(self.device.serial, timeout=5.0)
+            if str(pre_meta["app_pkg"]) != start_pkg or int(pre_meta["rotation"]) != start_rot:
+                stopped_reason = "app_changed"
+                break
+
+            if target_box is not None:
+                cx = target_box.cx
+                y_top = target_box.y + int(target_box.h * (0.5 - distance / 2))
+                y_bot = target_box.y + int(target_box.h * (0.5 + distance / 2))
+            else:
+                w = snap.width or 720
+                h = snap.height or 1560
+                cx = w // 2
+                y_top = int(h * (0.5 - distance / 2))
+                y_bot = int(h * (0.5 + distance / 2))
+
+            if direction == "down":
+                self.adb.shell_args(
+                    self.device.serial, ["input", "swipe", str(cx), str(y_bot), str(cx), str(y_top), "350"]
+                )
+            else:
+                self.adb.shell_args(
+                    self.device.serial, ["input", "swipe", str(cx), str(y_top), str(cx), str(y_bot), "350"]
+                )
+            if settle_ms > 0:
+                time.sleep(settle_ms / 1000.0)
+
+        return {
+            "app_pkg": start_pkg or "",
+            "direction": direction,
+            "pages_read": pages_read,
+            "count": len(collected),
+            "truncated": truncated,
+            "stopped_reason": stopped_reason,
+            "items": collected,
+        }
+
+    def rotate(self, mode: str) -> dict[str, Any]:
+        """Set device rotation (relative to natural display orientation) with readback."""
+        fixed_map = {
+            "0": "0",
+            "portrait": "0",
+            "90": "1",
+            "landscape": "1",
+            "180": "2",
+            "reverse-portrait": "2",
+            "270": "3",
+            "reverse-landscape": "3",
+        }
+        cleaned = mode.strip().lower()
+        if cleaned != "auto" and cleaned not in fixed_map:
+            raise ValidationError(
+                "invalid_rotation",
+                f"Invalid rotation {mode!r}. Use auto, portrait, landscape, "
+                "reverse-portrait, reverse-landscape, or 0/90/180/270.",
+            )
+
+        user = self._current_android_user()
+        prev_accel = self.adb.shell_args(
+            self.device.serial, ["settings", "--user", user, "get", "system", "accelerometer_rotation"], check=False
+        ).strip()
+        prev_rot = self.adb.shell_args(
+            self.device.serial, ["settings", "--user", user, "get", "system", "user_rotation"], check=False
+        ).strip()
+
+        if cleaned == "auto":
+            self.adb.shell_args(
+                self.device.serial, ["settings", "--user", user, "put", "system", "accelerometer_rotation", "1"]
+            )
+            cur_accel = self.adb.shell_args(
+                self.device.serial, ["settings", "--user", user, "get", "system", "accelerometer_rotation"]
+            ).strip()
+            if cur_accel != "1":
+                raise PhontrolError("rotate_failed", f"Expected accelerometer_rotation=1, read back {cur_accel!r}.")
+            return {
+                "mode": "auto",
+                "user": user,
+                "previous": {"accelerometer_rotation": prev_accel, "user_rotation": prev_rot},
+                "current": {"accelerometer_rotation": cur_accel, "user_rotation": prev_rot},
+            }
+
+        target_rot = fixed_map[cleaned]
+        self.adb.shell_args(
+            self.device.serial, ["settings", "--user", user, "put", "system", "user_rotation", target_rot]
+        )
+        self.adb.shell_args(
+            self.device.serial, ["settings", "--user", user, "put", "system", "accelerometer_rotation", "0"]
+        )
+        cur_accel = self.adb.shell_args(
+            self.device.serial, ["settings", "--user", user, "get", "system", "accelerometer_rotation"]
+        ).strip()
+        cur_rot = self.adb.shell_args(
+            self.device.serial, ["settings", "--user", user, "get", "system", "user_rotation"]
+        ).strip()
+        if cur_accel != "0" or cur_rot != target_rot:
+            raise PhontrolError(
+                "rotate_failed",
+                f"Rotation readback mismatch (accel={cur_accel!r}, user_rotation={cur_rot!r}, "
+                f"expected 0/{target_rot}).",
+            )
+        return {
+            "mode": cleaned,
+            "user": user,
+            "note": "user_rotation values (0..3) are relative to the device natural display orientation.",
+            "previous": {"accelerometer_rotation": prev_accel, "user_rotation": prev_rot},
+            "current": {"accelerometer_rotation": cur_accel, "user_rotation": cur_rot},
+        }
+
+    def set_theme(self, mode: str) -> dict[str, Any]:
+        """Switch Android UI night mode (light, dark, auto) and verify readback."""
+        mode_map = {"light": "no", "dark": "yes", "auto": "auto"}
+        cleaned = mode.strip().lower()
+        if cleaned not in mode_map:
+            raise ValidationError("invalid_theme", f"Invalid theme {mode!r}; expected light, dark, or auto.")
+        arg = mode_map[cleaned]
+        self.adb.shell_args(self.device.serial, ["cmd", "uimode", "night", arg])
+        readback = self.adb.shell_args(self.device.serial, ["cmd", "uimode", "night"]).strip()
+        expected_token = f"Night mode: {arg}"
+        if expected_token.lower() not in readback.lower():
+            raise PhontrolError(
+                "theme_mismatch",
+                f"Requested theme {cleaned!r} ({expected_token}), got readback {readback!r}.",
+            )
+        return {"theme": cleaned, "night_mode": arg, "readback": readback}
+
+    def clipboard_get(self) -> dict[str, Any]:
+        """Read Android clipboard via uiautomator2 helper (distinguishes empty string from unavailable)."""
+        try:
+            dev = self._get_u2()
+            val = dev.clipboard
+        except Exception as exc:
+            raise PhontrolError("clipboard_unavailable", f"Failed to read clipboard: {exc}") from exc
+        if val is None:
+            raise PhontrolError(
+                "clipboard_unavailable",
+                "Android returned null clipboard (Android 10+ restricts background clipboard reads "
+                "without focus/IME privilege).",
+            )
+        return {"text": str(val), "chars": len(str(val))}
+
+    def clipboard_set(self, text: str) -> dict[str, Any]:
+        """Write text to Android clipboard via uiautomator2 helper."""
+        try:
+            dev = self._get_u2()
+            dev.set_clipboard(text)
+        except Exception as exc:
+            raise PhontrolError("clipboard_unavailable", f"Failed to set clipboard: {exc}") from exc
+        return {"set": True, "chars": len(text)}
+
     def press_key(self, key: str) -> dict[str, str]:
         cleaned = key.strip()
         keycode = KEY_MAP.get(cleaned.lower())

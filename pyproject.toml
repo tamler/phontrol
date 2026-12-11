@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "phontrol"
-version = "0.1.0"
+version = "0.2.0"
 description = "Unattended, context-efficient Android phone control CLI for AI agents, game testing, and automation."
 readme = "README.md"
 license = "Apache-2.0"
@@ -32,6 +32,11 @@ dependencies = [
     "pillow>=10.0,<13",
     "uiautomator2>=3.2,<4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/tamler/phontrol"
+Repository = "https://github.com/tamler/phontrol"
+Issues = "https://github.com/tamler/phontrol/issues"
 
 [project.scripts]
 phontrol = "phontrol.cli:main"

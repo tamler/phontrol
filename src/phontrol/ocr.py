@@ -56,6 +56,81 @@ def _swift_source_bytes() -> bytes:
     return resource.read_bytes()
 
 
+def _cached_vision_binary_path() -> Path:
+    digest = hashlib.sha256(_swift_source_bytes()).hexdigest()[:12]
+    return _cache_dir() / f"phontrol-ocr-{digest}"
+
+
+def _apple_vision_available() -> tuple[bool, str]:
+    if sys.platform != "darwin":
+        return False, "macOS only"
+    cached = _cached_vision_binary_path()
+    if cached.exists() and os.access(cached, os.X_OK):
+        return True, f"cached binary ({cached.name})"
+    swiftc = shutil.which("swiftc")
+    if swiftc is None:
+        return False, "swiftc not found (install Xcode Command Line Tools: xcode-select --install)"
+    xcrun = shutil.which("xcrun")
+    if xcrun is not None:
+        try:
+            proc = subprocess.run([xcrun, "--find", "swiftc"], capture_output=True, text=True, timeout=5.0, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return False, "xcrun --find swiftc timed out or failed"
+        if proc.returncode != 0:
+            return False, "Xcode Command Line Tools not configured (run `xcode-select --install`)"
+    return True, f"swiftc ready ({swiftc})"
+
+
+def _tesseract_langs() -> list[str]:
+    tess = shutil.which("tesseract")
+    if tess is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [tess, "--list-langs"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines()[1:] if line.strip()]
+
+
+def _tesseract_available() -> tuple[bool, str]:
+    tess = shutil.which("tesseract")
+    if tess is None:
+        return False, "tesseract not found on PATH"
+    langs = _tesseract_langs()
+    if not langs:
+        return False, "tesseract has no installed language packs (or failed --list-langs)"
+    chosen = "eng" if "eng" in langs else langs[0]
+    return True, f"tesseract (lang={chosen}, {len(langs)} installed)"
+
+
+def detect_ocr_backend() -> dict[str, object]:
+    """Return active OCR backend ('apple_vision', 'tesseract', or 'unavailable') and details."""
+    vision_ok, vision_detail = _apple_vision_available()
+    if vision_ok:
+        return {"available": True, "backend": "apple_vision", "detail": vision_detail}
+    tess_ok, tess_detail = _tesseract_available()
+    if tess_ok:
+        return {"available": True, "backend": "tesseract", "detail": tess_detail}
+    hint = (
+        "Install Xcode Command Line Tools (`xcode-select --install`) or `brew install tesseract`."
+        if sys.platform == "darwin"
+        else "Install Tesseract OCR (`sudo apt install tesseract-ocr` or `brew install tesseract`)."
+    )
+    return {
+        "available": False,
+        "backend": "unavailable",
+        "detail": f"Vision: {vision_detail}; Tesseract: {tess_detail}. {hint}",
+    }
+
+
 def ensure_ocr_binary(timeout: float = 60.0) -> Path:
     """Compile and cache the native macOS Vision OCR helper if needed."""
     if sys.platform != "darwin":
@@ -100,10 +175,74 @@ def ensure_ocr_binary(timeout: float = 60.0) -> Path:
     return binary_path
 
 
-def run_ocr(image_path: Path, timeout: float = 15.0) -> list[OcrBox]:
-    """Run native macOS Vision OCR on an image file and return pixel-space boxes."""
-    if not image_path.exists():
-        raise PhontrolError("file_not_found", f"Image file not found: {image_path}")
+def parse_tesseract_tsv(tsv_text: str) -> list[OcrBox]:
+    """Group Tesseract TSV word rows (level=5) into line-level OcrBox objects (confidence 0..1)."""
+    lines = tsv_text.splitlines()
+    if len(lines) < 2:
+        return []
+    header = lines[0].split("\t")
+    col = {name: idx for idx, name in enumerate(header)}
+    required = (
+        "level",
+        "page_num",
+        "block_num",
+        "par_num",
+        "line_num",
+        "left",
+        "top",
+        "width",
+        "height",
+        "conf",
+        "text",
+    )
+    if not all(name in col for name in required):
+        return []
+
+    grouped: dict[tuple[int, int, int, int], list[tuple[int, int, int, int, float, str]]] = {}
+    for row_str in lines[1:]:
+        parts = row_str.split("\t")
+        if len(parts) < len(header):
+            continue
+        if parts[col["level"]] != "5":
+            continue
+        word = parts[col["text"]].strip()
+        if not word:
+            continue
+        try:
+            conf_raw = float(parts[col["conf"]])
+            if conf_raw < 0:
+                continue
+            key = (
+                int(parts[col["page_num"]]),
+                int(parts[col["block_num"]]),
+                int(parts[col["par_num"]]),
+                int(parts[col["line_num"]]),
+            )
+            left = int(parts[col["left"]])
+            top = int(parts[col["top"]])
+            width = int(parts[col["width"]])
+            height = int(parts[col["height"]])
+        except ValueError:
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        grouped.setdefault(key, []).append((left, top, width, height, min(100.0, conf_raw) / 100.0, word))
+
+    boxes: list[OcrBox] = []
+    for words in grouped.values():
+        x1 = min(w[0] for w in words)
+        y1 = min(w[1] for w in words)
+        x2 = max(w[0] + w[2] for w in words)
+        y2 = max(w[1] + w[3] for w in words)
+        avg_conf = sum(w[4] for w in words) / len(words)
+        text = " ".join(w[5] for w in words)
+        boxes.append(OcrBox(text=text, x=x1, y=y1, w=max(1, x2 - x1), h=max(1, y2 - y1), confidence=avg_conf))
+
+    boxes.sort(key=lambda b: (b.y // 12, b.x))
+    return boxes
+
+
+def _run_apple_vision(image_path: Path, timeout: float) -> list[OcrBox]:
     binary = ensure_ocr_binary(timeout=max(timeout, 30.0))
     try:
         proc = subprocess.run(
@@ -140,4 +279,60 @@ def run_ocr(image_path: Path, timeout: float = 15.0) -> list[OcrBox]:
                 confidence=float(item.get("confidence", 0.0)),
             )
         )
+    return boxes
+
+
+def _run_tesseract(image_path: Path, timeout: float) -> list[OcrBox]:
+    tess = shutil.which("tesseract")
+    if tess is None:
+        raise PhontrolError("ocr_unavailable", "tesseract binary not found on PATH.")
+    langs = _tesseract_langs()
+    if not langs:
+        raise PhontrolError("ocr_unavailable", "tesseract has no usable language packs installed.")
+    lang = "eng" if "eng" in langs else langs[0]
+    try:
+        proc = subprocess.run(
+            [tess, str(image_path), "stdout", "-l", lang, "--psm", "6", "tsv"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PhontrolError("ocr_timeout", f"Tesseract OCR timed out after {timeout:.1f}s.") from exc
+    if proc.returncode != 0:
+        raise PhontrolError(
+            "ocr_failed",
+            f"Tesseract OCR failed: {proc.stderr.strip() or proc.stdout.strip()}",
+        )
+    return parse_tesseract_tsv(proc.stdout)
+
+
+def run_ocr_with_backend(image_path: Path, timeout: float = 15.0) -> tuple[list[OcrBox], str]:
+    """Run best available local OCR backend (Apple Vision on macOS, Tesseract fallback)."""
+    if not image_path.exists():
+        raise PhontrolError("file_not_found", f"Image file not found: {image_path}")
+
+    vision_ok, _ = _apple_vision_available()
+    if vision_ok:
+        try:
+            return _run_apple_vision(image_path, timeout=timeout), "apple_vision"
+        except PhontrolError as exc:
+            if exc.code in ("ocr_compile_failed", "ocr_unavailable"):
+                tess_ok, _ = _tesseract_available()
+                if tess_ok:
+                    return _run_tesseract(image_path, timeout=timeout), "tesseract"
+            raise
+
+    tess_ok, _ = _tesseract_available()
+    if tess_ok:
+        return _run_tesseract(image_path, timeout=timeout), "tesseract"
+
+    info = detect_ocr_backend()
+    raise PhontrolError("ocr_unavailable", str(info["detail"]))
+
+
+def run_ocr(image_path: Path, timeout: float = 15.0) -> list[OcrBox]:
+    """Run local OCR on an image file and return pixel-space boxes."""
+    boxes, _ = run_ocr_with_backend(image_path, timeout=timeout)
     return boxes

@@ -66,8 +66,8 @@ def test_validators_reject_invalid_inputs() -> None:
 
 
 def test_compute_device_key_hardware_vs_placeholder() -> None:
-    k1, avail1 = compute_device_key("A26195A51AA", "A26195A51AA")
-    k2, avail2 = compute_device_key("A26195A51AA", "192.168.1.50:5555")
+    k1, avail1 = compute_device_key("SER123456789", "SER123456789")
+    k2, avail2 = compute_device_key("SER123456789", "192.168.1.50:5555")
     assert avail1 is True and avail2 is True
     assert k1 == k2
     assert k1.startswith("hw_")

@@ -10,7 +10,9 @@ from typing import Any
 import click
 
 from phontrol.adb import STAYON_MAP, AdbClient, ResolvedDevice
+from phontrol.batch import execute_batch, parse_batch_document
 from phontrol.diagnostics import fetch_package_logs, fetch_vitals
+from phontrol.doctor import run_doctor
 from phontrol.driver import PhoneDriver
 from phontrol.errors import EXIT_ERROR, PhontrolError, WaitTimeoutError
 from phontrol.media import (
@@ -22,7 +24,9 @@ from phontrol.media import (
     record_stop,
     take_screenshot,
 )
-from phontrol.ocr import run_ocr
+from phontrol.notifications import fetch_notifications
+from phontrol.ocr import run_ocr_with_backend
+from phontrol.skill import install_skill, load_bundled_skill
 from phontrol.state import DeviceStateStore, resolve_state_dir
 
 
@@ -443,11 +447,12 @@ def cmd_shot(ctx: CliContext, out_path: Path, max_dim: int, quality: int, raw: b
 @click.argument("image_path", type=click.Path(path_type=Path))
 @click.pass_obj
 def cmd_ocr(ctx: CliContext, image_path: Path) -> None:
-    """Run local macOS Vision OCR on any local PNG/JPG image."""
+    """Run local OCR (macOS Vision or Tesseract fallback) on any local PNG/JPG image."""
     try:
-        boxes = run_ocr(image_path)
+        boxes, backend = run_ocr_with_backend(image_path)
         data = {
             "image": str(image_path),
+            "backend": backend,
             "count": len(boxes),
             "boxes": [b.to_dict() for b in boxes],
         }
@@ -919,6 +924,279 @@ def cmd_state_reset(ctx: CliContext) -> None:
         )
     except PhontrolError as err:
         _emit_error(ctx, "state.reset", err)
+
+
+@cli.command("doctor")
+@click.option("--strict", is_flag=True, help="Exit 1 if any check reports status 'fail'.")
+@click.pass_obj
+def cmd_doctor(ctx: CliContext, strict: bool) -> None:
+    """Inspect local ADB, connected devices, IME, and OCR setup without mutating state."""
+    res = run_doctor(serial_flag=ctx.serial)
+    lines: list[str] = []
+    for item in res["checks"]:
+        tag = str(item["status"]).upper()
+        line = f"[{tag}] {item['name']}: {item['detail']}"
+        if item.get("hint"):
+            line += f"\n       hint: {item['hint']}"
+        lines.append(line)
+    _emit_ok(ctx, "doctor", res, "\n".join(lines), device=None)
+    if strict and not res["healthy"]:
+        raise SystemExit(EXIT_ERROR)
+
+
+@cli.group("skill")
+def cmd_skill() -> None:
+    """Print or install the bundled phontrol agent SKILL.md."""
+
+
+@cmd_skill.command("print")
+@click.pass_obj
+def cmd_skill_print(ctx: CliContext) -> None:
+    """Print the bundled SKILL.md."""
+    try:
+        content = load_bundled_skill()
+        _emit_ok(ctx, "skill.print", {"content": content, "bytes": len(content.encode("utf-8"))}, content, device=None)
+    except PhontrolError as err:
+        _emit_error(ctx, "skill.print", err)
+
+
+@cmd_skill.command("install")
+@click.option(
+    "--target",
+    type=click.Choice(["agents", "claude", "both"]),
+    default="agents",
+    show_default=True,
+    help="Target skill directory (~/.agents/skills, ~/.claude/skills, or both).",
+)
+@click.option("--force", is_flag=True, help="Overwrite non-phontrol files or symlinks.")
+@click.pass_obj
+def cmd_skill_install(ctx: CliContext, target: str, force: bool) -> None:
+    """Install the bundled SKILL.md for Claude Code, Codex, Antigravity, etc."""
+    try:
+        res = install_skill(target=target, force=force)
+        text = "installed SKILL.md -> " + ", ".join(res["installed"])
+        _emit_ok(ctx, "skill.install", res, text, device=None)
+    except PhontrolError as err:
+        _emit_error(ctx, "skill.install", err)
+
+
+@cli.command("tap-text")
+@click.argument("query")
+@click.option("--exact", is_flag=True, help="Require exact case-insensitive label match.")
+@click.option("--ocr", "ocr_on", is_flag=True, help="Search both UI tree and OCR text.")
+@click.option("--ocr-fallback", is_flag=True, help="Run OCR only if UI tree has no match.")
+@click.option("--index", type=int, default=None, help="0-based index when multiple elements match.")
+@click.option("--long", "long_ms", type=int, default=None, help="Long-press duration in ms.")
+@click.option("--double", is_flag=True, help="Double-tap matched element.")
+@click.pass_obj
+def cmd_tap_text(
+    ctx: CliContext,
+    query: str,
+    exact: bool,
+    ocr_on: bool,
+    ocr_fallback: bool,
+    index: int | None,
+    long_ms: int | None,
+    double: bool,
+) -> None:
+    """Find text in UI tree (or OCR) and tap it in a single turn."""
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        ocr_mode = "on" if ocr_on else ("fallback" if ocr_fallback else "off")
+        with store.lock(timeout=ctx.lock_timeout):
+            res = driver.tap_text(
+                query=query,
+                exact=exact,
+                ocr_mode=ocr_mode,
+                index=index,
+                long_ms=long_ms,
+                double=double,
+            )
+        _emit_ok(
+            ctx,
+            "tap-text",
+            res,
+            f"tapped ({res['source']}) {res['matched_label']!r} @{res['x']},{res['y']}",
+            device=dev.serial,
+        )
+    except PhontrolError as err:
+        _emit_error(ctx, "tap-text", err)
+
+
+@cli.command("read-list")
+@click.option("--direction", type=click.Choice(["down", "up"]), default="down", show_default=True)
+@click.option("--max-screens", type=int, default=5, show_default=True, help="Max pages to read (1..20).")
+@click.option("--max-items", type=int, default=200, show_default=True, help="Max items to collect (1..1000).")
+@click.option("--distance", type=float, default=0.6, show_default=True, help="Scroll fraction (0.1..0.9).")
+@click.option("--settle-ms", type=int, default=450, show_default=True, help="Pause after each swipe (ms).")
+@click.pass_obj
+def cmd_read_list(
+    ctx: CliContext,
+    direction: str,
+    max_screens: int,
+    max_items: int,
+    distance: float,
+    settle_ms: int,
+) -> None:
+    """Scroll a list and return overlap-deduplicated items in one call."""
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = driver.read_list(
+                direction=direction,
+                max_screens=max_screens,
+                max_items=max_items,
+                distance=distance,
+                settle_ms=settle_ms,
+            )
+        header = (
+            f"read-list app={res['app_pkg'] or 'unknown'} pages={res['pages_read']} "
+            f"items={res['count']} stopped={res['stopped_reason']}"
+        )
+        lines = [header, *(json.dumps(item, ensure_ascii=False) for item in res["items"])]
+        _emit_ok(ctx, "read-list", res, "\n".join(lines), device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "read-list", err)
+
+
+@cli.command("batch")
+@click.argument("source")
+@click.option("--continue-on-error", is_flag=True, help="Continue running remaining steps after a failure.")
+@click.pass_obj
+def cmd_batch(ctx: CliContext, source: str, continue_on_error: bool) -> None:
+    """Run a JSON batch of steps (file path or '-' for stdin) under one device lock."""
+    try:
+        if source == "-":
+            raw_text = sys.stdin.read()
+        else:
+            path = Path(source)
+            if not path.exists() or not path.is_file():
+                raise PhontrolError("file_not_found", f"Batch file not found: {path}")
+            raw_text = path.read_text(encoding="utf-8")
+        steps = parse_batch_document(raw_text)
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            report, exit_code = execute_batch(driver, steps, continue_on_error=continue_on_error)
+        if exit_code != 0:
+            if ctx.as_json:
+                first_err = next(
+                    (s["error"] for s in report["steps"] if not s["ok"]),
+                    {"code": "batch_failed", "message": "One or more batch steps failed."},
+                )
+                click.echo(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "command": "batch",
+                            "device": dev.serial,
+                            "data": report,
+                            "error": first_err,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                click.echo(
+                    f"Batch failed ({report['failed']}/{report['executed']} failed of {report['total']} steps).",
+                    err=True,
+                )
+            raise SystemExit(exit_code)
+        _emit_ok(
+            ctx,
+            "batch",
+            report,
+            f"batch ok: {report['executed']}/{report['total']} steps succeeded",
+            device=dev.serial,
+        )
+    except PhontrolError as err:
+        _emit_error(ctx, "batch", err)
+
+
+@cli.command("notifications")
+@click.option("--max", "max_items", type=int, default=30, show_default=True, help="Max active notifications (1..100).")
+@click.option("--pkg", default=None, help="Filter notifications by package name.")
+@click.option("--redact", is_flag=True, help="Omit --noredact when querying dumpsys notification.")
+@click.pass_obj
+def cmd_notifications(ctx: CliContext, max_items: int, pkg: str | None, redact: bool) -> None:
+    """Read active posted notifications from the device."""
+    try:
+        adb, dev, _, _ = _make_driver(ctx)
+        res = fetch_notifications(adb, dev.serial, max_items=max_items, pkg_filter=pkg, redact=redact)
+        lines = [
+            f"[{n['package']}] {json.dumps(n['title'], ensure_ascii=False)}: "
+            f"{json.dumps(n['text'], ensure_ascii=False)}"
+            for n in res["notifications"]
+        ]
+        if res["truncated"]:
+            lines.append(f"# truncated to {max_items} notifications")
+        _emit_ok(ctx, "notifications", res, "\n".join(lines) or "(no active notifications)", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "notifications", err)
+
+
+@cli.group("clipboard")
+def cmd_clipboard() -> None:
+    """Explicit opt-in clipboard get/set (independent of `phontrol type`)."""
+
+
+@cmd_clipboard.command("get")
+@click.pass_obj
+def cmd_clipboard_get(ctx: CliContext) -> None:
+    """Read Android clipboard text."""
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = driver.clipboard_get()
+        _emit_ok(ctx, "clipboard.get", res, res["text"], device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "clipboard.get", err)
+
+
+@cmd_clipboard.command("set")
+@click.argument("text")
+@click.pass_obj
+def cmd_clipboard_set(ctx: CliContext, text: str) -> None:
+    """Write text to Android clipboard."""
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = driver.clipboard_set(text)
+        _emit_ok(ctx, "clipboard.set", res, f"clipboard set ({res['chars']} chars)", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "clipboard.set", err)
+
+
+@cli.command("rotate")
+@click.argument(
+    "mode",
+    type=click.Choice(
+        ["auto", "portrait", "landscape", "reverse-portrait", "reverse-landscape", "0", "90", "180", "270"]
+    ),
+)
+@click.pass_obj
+def cmd_rotate(ctx: CliContext, mode: str) -> None:
+    """Set device screen rotation (relative to natural orientation) or auto-rotate."""
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = driver.rotate(mode)
+        _emit_ok(ctx, "rotate", res, f"rotation set to {res['mode']}", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "rotate", err)
+
+
+@cli.command("theme")
+@click.argument("mode", type=click.Choice(["light", "dark", "auto"]))
+@click.pass_obj
+def cmd_theme(ctx: CliContext, mode: str) -> None:
+    """Switch Android UI night mode (light, dark, auto)."""
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = driver.set_theme(mode)
+        _emit_ok(ctx, "theme", res, f"theme={res['theme']} ({res['readback']})", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "theme", err)
 
 
 @cli.command("shell", context_settings={"ignore_unknown_options": True})
