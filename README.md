@@ -30,10 +30,16 @@ Instead of loading dozens of MCP tool schemas into every agent turn, agents driv
 
 ## Installation
 
-Until `phontrol` is published to PyPI, install directly from this repository with `uv`:
+Install directly from GitHub with `uv`:
 
 ```bash
-git clone <repo-url> phontrol
+uv tool install git+https://github.com/tamler/phontrol
+```
+
+Or clone and install locally:
+
+```bash
+git clone https://github.com/tamler/phontrol.git
 cd phontrol
 uv tool install .
 # or editable during development:
