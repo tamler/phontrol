@@ -11,10 +11,13 @@ import click
 
 from phontrol.adb import STAYON_MAP, AdbClient, ResolvedDevice
 from phontrol.batch import execute_batch, parse_batch_document
+from phontrol.conditions import BATTERY_STATUS_MAP, battery_reset, battery_set, battery_status, net_set, net_status
 from phontrol.diagnostics import fetch_package_logs, fetch_vitals
 from phontrol.doctor import run_doctor
 from phontrol.driver import PhoneDriver
 from phontrol.errors import EXIT_ERROR, PhontrolError, WaitTimeoutError
+from phontrol.intents import share_content
+from phontrol.macro import macro_record_step, macro_run, macro_start, macro_status, macro_stop
 from phontrol.media import (
     MAX_RECORD_SECONDS,
     push_media,
@@ -22,12 +25,14 @@ from phontrol.media import (
     record_start,
     record_status,
     record_stop,
-    take_screenshot,
 )
-from phontrol.notifications import fetch_notifications
+from phontrol.notifications import fetch_notifications, wait_for_otp
 from phontrol.ocr import run_ocr_with_backend
+from phontrol.popups import dismiss_popups
+from phontrol.session import format_session_summary, session_start, session_status, session_stop
 from phontrol.skill import install_skill, load_bundled_skill
 from phontrol.state import DeviceStateStore, resolve_state_dir
+from phontrol.vision import parse_scales
 
 
 @dataclass
@@ -212,9 +217,53 @@ def cmd_tap(
                 verify=verify,
                 strict_bounds=strict_bounds,
             )
+            step: dict[str, Any] = {"action": "tap", "target": target}
+            if long_ms is not None:
+                step["long_ms"] = long_ms
+            if double:
+                step["double"] = True
+            if not verify:
+                step["verify"] = False
+            if strict_bounds:
+                step["strict_bounds"] = True
+            macro_record_step(store, step)
         _emit_ok(ctx, "tap", res, f"tapped {target} @{res['x']},{res['y']}", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "tap", err)
+
+
+@cli.command("hold")
+@click.argument("target")
+@click.option("--ms", "duration_ms", type=int, default=1000, show_default=True, help="Hold duration in milliseconds.")
+@click.option("--verify/--no-verify", default=True, show_default=True, help="Re-verify ref before holding.")
+@click.option("--strict-bounds", is_flag=True, help="Reject ref if live center shifted >40px.")
+@click.pass_obj
+def cmd_hold(
+    ctx: CliContext,
+    target: str,
+    duration_ms: int,
+    verify: bool,
+    strict_bounds: bool,
+) -> None:
+    """Press and hold a ref (<epoch>.<n>) or coordinates (x,y)."""
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = driver.hold(
+                target=target,
+                duration_ms=duration_ms,
+                verify=verify,
+                strict_bounds=strict_bounds,
+            )
+            step: dict[str, Any] = {"action": "hold", "target": target, "ms": duration_ms}
+            if not verify:
+                step["verify"] = False
+            if strict_bounds:
+                step["strict_bounds"] = True
+            macro_record_step(store, step)
+        _emit_ok(ctx, "hold", res, f"held {target} @{res['x']},{res['y']} ({duration_ms}ms)", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "hold", err)
 
 
 @cli.command("swipe")
@@ -228,6 +277,7 @@ def cmd_swipe(ctx: CliContext, start: str, end: str, duration_ms: int) -> None:
         _, dev, store, driver = _make_driver(ctx)
         with store.lock(timeout=ctx.lock_timeout):
             res = driver.swipe(start, end, duration_ms=duration_ms)
+            macro_record_step(store, {"action": "swipe", "start": start, "end": end, "ms": duration_ms})
         _emit_ok(ctx, "swipe", res, f"swiped {start} -> {end} ({duration_ms}ms)", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "swipe", err)
@@ -244,6 +294,7 @@ def cmd_drag(ctx: CliContext, start: str, end: str, duration_ms: int) -> None:
         _, dev, store, driver = _make_driver(ctx)
         with store.lock(timeout=ctx.lock_timeout):
             res = driver.swipe(start, end, duration_ms=duration_ms)
+            macro_record_step(store, {"action": "drag", "start": start, "end": end, "ms": duration_ms})
         _emit_ok(ctx, "drag", res, f"dragged {start} -> {end} ({duration_ms}ms)", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "drag", err)
@@ -260,6 +311,9 @@ def cmd_scroll(ctx: CliContext, direction: str, distance: float, duration_ms: in
         _, dev, store, driver = _make_driver(ctx)
         with store.lock(timeout=ctx.lock_timeout):
             res = driver.scroll(direction=direction, distance=distance, duration_ms=duration_ms)
+            macro_record_step(
+                store, {"action": "scroll", "direction": direction, "distance": distance, "ms": duration_ms}
+            )
         _emit_ok(ctx, "scroll", res, f"scrolled {direction}", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "scroll", err)
@@ -298,6 +352,18 @@ def cmd_type(
                 verify=verify,
                 allow_ascii_fallback=allow_ascii_fallback,
             )
+            step: dict[str, Any] = {"action": "type", "text": text}
+            if ref is not None:
+                step["ref"] = ref
+            if clear:
+                step["clear"] = True
+            if enter:
+                step["enter"] = True
+            if not verify:
+                step["verify"] = False
+            if allow_ascii_fallback:
+                step["allow_ascii_fallback"] = True
+            macro_record_step(store, step)
         _emit_ok(ctx, "type", res, f"typed {res['chars']} chars ({res['method']})", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "type", err)
@@ -312,6 +378,7 @@ def cmd_key(ctx: CliContext, key_name: str) -> None:
         _, dev, store, driver = _make_driver(ctx)
         with store.lock(timeout=ctx.lock_timeout):
             res = driver.press_key(key_name)
+            macro_record_step(store, {"action": "key", "key": key_name})
         _emit_ok(ctx, "key", res, f"pressed {res['keycode']}", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "key", err)
@@ -328,6 +395,12 @@ def cmd_open(ctx: CliContext, uri: str, mime: str | None, pkg: str | None) -> No
         adb, dev, store, _ = _make_driver(ctx)
         with store.lock(timeout=ctx.lock_timeout):
             out = adb.open_uri(dev.serial, uri=uri, mime=mime, pkg=pkg)
+            step: dict[str, Any] = {"action": "open", "uri": uri}
+            if mime:
+                step["mime"] = mime
+            if pkg:
+                step["pkg"] = pkg
+            macro_record_step(store, step)
         _emit_ok(
             ctx,
             "open",
@@ -339,14 +412,71 @@ def cmd_open(ctx: CliContext, uri: str, mime: str | None, pkg: str | None) -> No
         _emit_error(ctx, "open", err)
 
 
+@cli.command("share")
+@click.argument("file_path", type=click.Path(path_type=Path), required=False, default=None)
+@click.option("--to", "to_pkg", default=None, help="Target Android package name (e.g. com.zhiliaoapp.musically).")
+@click.option("--text", default=None, help="Caption or text payload (EXTRA_TEXT).")
+@click.option("--mime", default=None, help="Override MIME type (auto-detected from file extension).")
+@click.option("--remote", default=None, help="Custom remote destination path (default: /sdcard/DCIM/Phontrol/<name>).")
+@click.option("--no-overwrite", is_flag=True, help="Fail if remote file already exists.")
+@click.option("--index-timeout", type=float, default=6.0, show_default=True, help="Seconds to wait for MediaStore URI.")
+@click.pass_obj
+def cmd_share(
+    ctx: CliContext,
+    file_path: Path | None,
+    to_pkg: str | None,
+    text: str | None,
+    mime: str | None,
+    remote: str | None,
+    no_overwrite: bool,
+    index_timeout: float,
+) -> None:
+    """Push media (if provided) and share file/text directly to an app via ACTION_SEND."""
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = share_content(
+                adb=adb,
+                serial=dev.serial,
+                file_path=file_path,
+                text=text,
+                to_pkg=to_pkg,
+                mime=mime,
+                remote_path=remote,
+                overwrite=not no_overwrite,
+                index_timeout=index_timeout,
+            )
+            step: dict[str, Any] = {"action": "share"}
+            if file_path is not None:
+                step["file"] = str(file_path.expanduser().resolve())
+            if text is not None:
+                step["text"] = text
+            if to_pkg is not None:
+                step["to"] = to_pkg
+            if mime is not None:
+                step["mime"] = mime
+            if remote is not None:
+                step["remote"] = remote
+            if no_overwrite:
+                step["overwrite"] = False
+            macro_record_step(store, step)
+        target_note = f" to {to_pkg}" if to_pkg else ""
+        uri_note = f" ({res['media_uri']})" if res["media_uri"] else ""
+        _emit_ok(ctx, "share", res, f"shared {res['mime']}{target_note}{uri_note}", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "share", err)
+
+
 @cli.command("wait")
 @click.option("--text", default=None, help="Wait until substring appears in UI (or OCR with --ocr).")
 @click.option("--gone", default=None, help="Wait until substring disappears.")
 @click.option("--pkg", default=None, help="Wait until foreground package matches.")
 @click.option("--settle", is_flag=True, help="Wait for consecutive identical UI dumps.")
 @click.option("--stable-frame", is_flag=True, help="Wait for consecutive stable screenshot frames.")
-@click.option("--ocr", "use_ocr", is_flag=True, help="Include macOS Vision OCR when matching --text/--gone.")
-@click.option("--allow-blank", is_flag=True, help="Allow all-black frames in --stable-frame.")
+@click.option("--change", is_flag=True, help="Wait until screenshot pixels change beyond --threshold from baseline.")
+@click.option("--crop", default=None, help="Crop region 'x,y,w,h' for --stable-frame / --change.")
+@click.option("--ocr", "use_ocr", is_flag=True, help="Include OCR when matching --text/--gone.")
+@click.option("--allow-blank", is_flag=True, help="Allow all-black frames in --stable-frame / --change.")
 @click.option(
     "--samples",
     type=int,
@@ -377,6 +507,8 @@ def cmd_wait(
     pkg: str | None,
     settle: bool,
     stable_frame: bool,
+    change: bool,
+    crop: str | None,
     use_ocr: bool,
     allow_blank: bool,
     samples: int,
@@ -396,6 +528,8 @@ def cmd_wait(
                 pkg=pkg,
                 settle=settle,
                 stable_frame=stable_frame,
+                change=change,
+                crop=crop,
                 use_ocr=use_ocr,
                 allow_blank=allow_blank,
                 samples=samples,
@@ -404,6 +538,32 @@ def cmd_wait(
                 timeout=timeout,
                 deadline=deadline,
             )
+            step: dict[str, Any] = {
+                "action": "wait",
+                "timeout": timeout,
+                "samples": samples,
+                "threshold": threshold,
+                "interval": interval,
+            }
+            if text:
+                step["text"] = text
+            if gone:
+                step["gone"] = gone
+            if pkg:
+                step["pkg"] = pkg
+            if settle:
+                step["settle"] = True
+            if stable_frame:
+                step["stable_frame"] = True
+            if change:
+                step["change"] = True
+            if crop:
+                step["crop"] = crop
+            if use_ocr:
+                step["ocr"] = True
+            if allow_blank:
+                step["allow_blank"] = True
+            macro_record_step(store, step)
         _emit_ok(
             ctx,
             "wait",
@@ -426,21 +586,127 @@ def cmd_wait(
 )
 @click.option("--quality", type=int, default=80, show_default=True, help="JPEG quality (1..95).")
 @click.option("--raw", is_flag=True, help="Save original unresized PNG bytes.")
+@click.option("--annotate", is_flag=True, help="Draw Set-of-Mark [ref] boxes on the screenshot.")
+@click.option("--ocr", "use_ocr", is_flag=True, help="Include OCR boxes when --annotate is set.")
+@click.option("--grid", is_flag=True, help="Draw labeled device-pixel coordinate grid.")
+@click.option("--grid-step", type=int, default=200, show_default=True, help="Grid line spacing in device pixels.")
+@click.option("--crop", default=None, help="Crop region 'x,y,w,h' in device pixels.")
 @click.pass_obj
-def cmd_shot(ctx: CliContext, out_path: Path, max_dim: int, quality: int, raw: bool) -> None:
-    """Capture a screenshot (resized JPEG by default for low-token multimodal agents)."""
+def cmd_shot(
+    ctx: CliContext,
+    out_path: Path,
+    max_dim: int,
+    quality: int,
+    raw: bool,
+    annotate: bool,
+    use_ocr: bool,
+    grid: bool,
+    grid_step: int,
+    crop: str | None,
+) -> None:
+    """Capture a screenshot with optional Set-of-Mark annotations, coordinate grid, and crop."""
     try:
-        adb, dev, store, _ = _make_driver(ctx)
+        _, dev, store, driver = _make_driver(ctx)
         with store.lock(timeout=ctx.lock_timeout):
-            res = take_screenshot(adb, dev.serial, out_path=out_path, max_dim=max_dim, quality=quality, raw=raw)
+            res = driver.capture_shot(
+                out_path=out_path,
+                max_dim=max_dim,
+                quality=quality,
+                raw=raw,
+                annotate=annotate,
+                use_ocr=use_ocr,
+                grid=grid,
+                grid_step=grid_step,
+                crop=crop,
+            )
         blank_note = " blank_frame=true" if res.is_blank_frame else ""
+        ann_note = f" annotations={len(res.annotations)}" if res.annotations is not None else ""
+        grid_note = " grid=true" if res.grid else ""
         text = (
             f"saved {res.path} device_size={res.device_width}x{res.device_height} "
-            f"image_size={res.image_width}x{res.image_height} scale={res.scale:.4f}{blank_note}"
+            f"image_size={res.image_width}x{res.image_height} scale={res.scale:.4f}"
+            f"{ann_note}{grid_note}{blank_note}"
         )
         _emit_ok(ctx, "shot", res.to_dict(), text, device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "shot", err)
+
+
+@cli.command("find-image")
+@click.argument("template_path", type=click.Path(path_type=Path))
+@click.option("--threshold", type=float, default=0.85, show_default=True, help="NCC match threshold (0.1..1.0).")
+@click.option("--crop", default=None, help="Restrict search to region 'x,y,w,h' in device pixels.")
+@click.option("--scales", default="1.0", show_default=True, help="Comma-separated scale factors (e.g. 0.8,1.0,1.2).")
+@click.option("--tap", is_flag=True, help="Tap the matched center if found.")
+@click.option("--long", "long_ms", type=int, default=None, help="Long-press duration in ms when --tap is set.")
+@click.pass_obj
+def cmd_find_image(
+    ctx: CliContext,
+    template_path: Path,
+    threshold: float,
+    crop: str | None,
+    scales: str,
+    tap: bool,
+    long_ms: int | None,
+) -> None:
+    """Locate an icon or sprite template PNG on the current screen (and optionally tap it)."""
+    try:
+        parsed_scales = parse_scales(scales)
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = driver.find_image(
+                template_path=template_path,
+                threshold=threshold,
+                crop=crop,
+                scales=parsed_scales,
+                tap=tap,
+                long_ms=long_ms,
+            )
+            step: dict[str, Any] = {
+                "action": "find_image",
+                "template": str(template_path.expanduser().resolve()),
+                "threshold": threshold,
+            }
+            if crop:
+                step["crop"] = crop
+            if scales != "1.0":
+                step["scales"] = scales
+            if tap:
+                step["tap"] = True
+            if long_ms is not None:
+                step["long_ms"] = long_ms
+            macro_record_step(store, step)
+        if not res["found"]:
+            err_msg = f"Template {template_path.name} not found (best score={res['score']} < {threshold})."
+            if ctx.as_json:
+                click.echo(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "command": "find-image",
+                            "device": dev.serial,
+                            "data": res,
+                            "error": {
+                                "code": "image_not_found",
+                                "message": err_msg,
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                raise SystemExit(EXIT_ERROR)
+            raise PhontrolError("image_not_found", err_msg)
+        cx, cy = res["center"]
+        tapped_note = " (tapped)" if res["tapped"] else ""
+        _emit_ok(
+            ctx,
+            "find-image",
+            res,
+            f"found {template_path.name} score={res['score']} @{cx},{cy}{tapped_note}",
+            device=dev.serial,
+        )
+    except PhontrolError as err:
+        _emit_error(ctx, "find-image", err)
 
 
 @cli.command("ocr")
@@ -563,6 +829,7 @@ def cmd_app_launch(ctx: CliContext, package: str) -> None:
         _, dev, store, driver = _make_driver(ctx)
         with store.lock(timeout=ctx.lock_timeout):
             res = driver.app_launch(package)
+            macro_record_step(store, {"action": "app_launch", "package": package})
         _emit_ok(ctx, "app.launch", res, f"launched {package}", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "app.launch", err)
@@ -576,6 +843,7 @@ def cmd_app_stop(ctx: CliContext, package: str) -> None:
         _, dev, store, driver = _make_driver(ctx)
         with store.lock(timeout=ctx.lock_timeout):
             res = driver.app_stop(package)
+            macro_record_step(store, {"action": "app_stop", "package": package})
         _emit_ok(ctx, "app.stop", res, f"stopped {package}", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "app.stop", err)
@@ -1012,6 +1280,20 @@ def cmd_tap_text(
                 long_ms=long_ms,
                 double=double,
             )
+            step: dict[str, Any] = {"action": "tap_text", "query": query}
+            if exact:
+                step["exact"] = True
+            if ocr_on:
+                step["ocr"] = True
+            if ocr_fallback:
+                step["ocr_fallback"] = True
+            if index is not None:
+                step["index"] = index
+            if long_ms is not None:
+                step["long_ms"] = long_ms
+            if double:
+                step["double"] = True
+            macro_record_step(store, step)
         _emit_ok(
             ctx,
             "tap-text",
@@ -1197,6 +1479,427 @@ def cmd_theme(ctx: CliContext, mode: str) -> None:
         _emit_ok(ctx, "theme", res, f"theme={res['theme']} ({res['readback']})", device=dev.serial)
     except PhontrolError as err:
         _emit_error(ctx, "theme", err)
+
+
+@cli.group("popup")
+def cmd_popup() -> None:
+    """Detect and safely dismiss Android permission dialogs and nag modals."""
+
+
+@cmd_popup.command("dismiss")
+@click.option(
+    "--policy",
+    type=click.Choice(["allow", "deny", "dismiss"]),
+    default="allow",
+    show_default=True,
+    help="Permission policy (allow/deny) or dismiss-only for nag popups.",
+)
+@click.option("--max", "max_dialogs", type=int, default=3, show_default=True, help="Max chained popups to dismiss.")
+@click.option("--dry-run", is_flag=True, help="Report matching popup button without tapping.")
+@click.pass_obj
+def cmd_popup_dismiss(ctx: CliContext, policy: str, max_dialogs: int, dry_run: bool) -> None:
+    """Dismiss active Android permission sheets and common nag popups safely."""
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = dismiss_popups(driver, policy=policy, max_dialogs=max_dialogs, dry_run=dry_run)
+            if not dry_run:
+                macro_record_step(store, {"action": "popup_dismiss", "policy": policy, "max": max_dialogs})
+        if res["dismissed_count"] == 0:
+            text = "no matching popup"
+        else:
+            parts = [f"{a['label']!r} ({a['reason']}) @{a['x']},{a['y']}" for a in res["actions"]]
+            prefix = "would dismiss" if dry_run else "dismissed"
+            text = f"{prefix} {res['dismissed_count']}: " + "; ".join(parts)
+        _emit_ok(ctx, "popup.dismiss", res, text, device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "popup.dismiss", err)
+
+
+@cli.command("otp")
+@click.option("--from", "sender_filter", default=None, help="Filter notifications by sender/title/package substring.")
+@click.option("--pkg", "pkg_filter", default=None, help="Filter strictly by Android package name.")
+@click.option("--timeout", type=float, default=30.0, show_default=True, help="Seconds to wait (0 = scan once).")
+@click.option("--interval", type=float, default=1.0, show_default=True, help="Polling interval in seconds.")
+@click.option("--since-now", is_flag=True, help="Ignore existing notifications and wait for a new OTP.")
+@click.option("--min-digits", type=int, default=4, show_default=True, help="Minimum OTP digits.")
+@click.option("--max-digits", type=int, default=8, show_default=True, help="Maximum OTP digits.")
+@click.pass_obj
+def cmd_otp(
+    ctx: CliContext,
+    sender_filter: str | None,
+    pkg_filter: str | None,
+    timeout: float,
+    interval: float,
+    since_now: bool,
+    min_digits: int,
+    max_digits: int,
+) -> None:
+    """Extract a verification/2FA OTP code from active or incoming notifications."""
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = wait_for_otp(
+                adb=adb,
+                serial=dev.serial,
+                sender_filter=sender_filter,
+                pkg_filter=pkg_filter,
+                timeout=timeout,
+                interval=interval,
+                since_now=since_now,
+                min_digits=min_digits,
+                max_digits=max_digits,
+            )
+        _emit_ok(ctx, "otp", res, str(res["code"]), device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "otp", err)
+
+
+@cli.group("net")
+def cmd_net() -> None:
+    """Inspect or simulate network conditions (Wi-Fi, mobile data, offline/online)."""
+
+
+@cmd_net.command("status")
+@click.pass_obj
+def cmd_net_status(ctx: CliContext) -> None:
+    try:
+        adb, dev, _, _ = _make_driver(ctx)
+        res = net_status(adb, dev.serial)
+        text = (
+            f"wifi={'on' if res['wifi_enabled'] else 'off'} "
+            f"data={'on' if res['mobile_data_enabled'] else 'off'} "
+            f"airplane={'on' if res['airplane_mode'] else 'off'} "
+            f"ip={res['wifi_ip'] or 'none'}"
+        )
+        _emit_ok(ctx, "net.status", res, text, device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "net.status", err)
+
+
+@cmd_net.command("wifi")
+@click.argument("state", type=click.Choice(["on", "off"]))
+@click.option("--force", is_flag=True, help="Allow disabling Wi-Fi even over TCP/IP ADB.")
+@click.pass_obj
+def cmd_net_wifi(ctx: CliContext, state: str, force: bool) -> None:
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        mode = f"wifi-{state}"
+        with store.lock(timeout=ctx.lock_timeout):
+            res = net_set(adb, dev.serial, mode=mode, force=force)
+            macro_record_step(store, {"action": "net", "mode": mode, "force": force})
+        _emit_ok(ctx, "net.wifi", res, f"net {mode}", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "net.wifi", err)
+
+
+@cmd_net.command("data")
+@click.argument("state", type=click.Choice(["on", "off"]))
+@click.pass_obj
+def cmd_net_data(ctx: CliContext, state: str) -> None:
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        mode = f"data-{state}"
+        with store.lock(timeout=ctx.lock_timeout):
+            res = net_set(adb, dev.serial, mode=mode)
+            macro_record_step(store, {"action": "net", "mode": mode})
+        _emit_ok(ctx, "net.data", res, f"net {mode}", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "net.data", err)
+
+
+@cmd_net.command("offline")
+@click.option("--force", is_flag=True, help="Allow going offline even over TCP/IP ADB.")
+@click.pass_obj
+def cmd_net_offline(ctx: CliContext, force: bool) -> None:
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = net_set(adb, dev.serial, mode="offline", force=force)
+            macro_record_step(store, {"action": "net", "mode": "offline", "force": force})
+        _emit_ok(ctx, "net.offline", res, "net offline", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "net.offline", err)
+
+
+@cmd_net.command("online")
+@click.pass_obj
+def cmd_net_online(ctx: CliContext) -> None:
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = net_set(adb, dev.serial, mode="online")
+            macro_record_step(store, {"action": "net", "mode": "online"})
+        _emit_ok(ctx, "net.online", res, "net online", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "net.online", err)
+
+
+@cmd_net.command("reset")
+@click.pass_obj
+def cmd_net_reset(ctx: CliContext) -> None:
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = net_set(adb, dev.serial, mode="reset")
+            macro_record_step(store, {"action": "net", "mode": "reset"})
+        _emit_ok(ctx, "net.reset", res, "net reset (online)", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "net.reset", err)
+
+
+@cli.group("battery")
+def cmd_battery() -> None:
+    """Inspect or mock Android battery state for QA testing (zero root)."""
+
+
+@cmd_battery.command("status")
+@click.pass_obj
+def cmd_battery_status(ctx: CliContext) -> None:
+    try:
+        adb, dev, _, _ = _make_driver(ctx)
+        res = battery_status(adb, dev.serial)
+        text = f"battery={res['level_pct']}% status={res['status']} temp={res['temp_c']}C usb={res['usb_powered']}"
+        _emit_ok(ctx, "battery.status", res, text, device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "battery.status", err)
+
+
+@cmd_battery.command("set")
+@click.option("--level", type=int, default=None, help="Mock battery percentage (0..100).")
+@click.option(
+    "--status",
+    type=click.Choice(sorted(BATTERY_STATUS_MAP)),
+    default=None,
+    help="Mock charging status.",
+)
+@click.option("--unplug", is_flag=True, help="Simulate unplugged battery.")
+@click.pass_obj
+def cmd_battery_set(ctx: CliContext, level: int | None, status: str | None, unplug: bool) -> None:
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = battery_set(adb, dev.serial, level=level, status=status, unplug=unplug)
+            step: dict[str, Any] = {"action": "battery"}
+            if level is not None:
+                step["level"] = level
+            if status is not None:
+                step["status"] = status
+            if unplug:
+                step["unplug"] = True
+            macro_record_step(store, step)
+        bat = res["battery"]
+        _emit_ok(
+            ctx,
+            "battery.set",
+            res,
+            f"battery mocked level={bat['level_pct']}% status={bat['status']}",
+            device=dev.serial,
+        )
+    except PhontrolError as err:
+        _emit_error(ctx, "battery.set", err)
+
+
+@cmd_battery.command("reset")
+@click.pass_obj
+def cmd_battery_reset(ctx: CliContext) -> None:
+    try:
+        adb, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = battery_reset(adb, dev.serial)
+            macro_record_step(store, {"action": "battery", "reset": True})
+        bat = res["battery"]
+        _emit_ok(
+            ctx,
+            "battery.reset",
+            res,
+            f"battery reset level={bat['level_pct']}% status={bat['status']}",
+            device=dev.serial,
+        )
+    except PhontrolError as err:
+        _emit_error(ctx, "battery.reset", err)
+
+
+@cli.group("session")
+def cmd_session() -> None:
+    """Run QA/game-testing capture sessions (video + vitals + crash/ANR bundle)."""
+
+
+@cmd_session.command("start")
+@click.argument("out_dir", type=click.Path(path_type=Path))
+@click.option("--pkg", default=None, help="Target app package for gfxinfo, meminfo, and crash attribution.")
+@click.option("--record", is_flag=True, help="Record MP4 video during the session.")
+@click.option("--max-seconds", type=int, default=MAX_RECORD_SECONDS, show_default=True, help="Max recording seconds.")
+@click.option("--bit-rate", type=int, default=4_000_000, show_default=True, help="Recording bitrate in bps.")
+@click.option("--size", default=None, help="Recording WxH size.")
+@click.pass_obj
+def cmd_session_start(
+    ctx: CliContext,
+    out_dir: Path,
+    pkg: str | None,
+    record: bool,
+    max_seconds: int,
+    bit_rate: int,
+    size: str | None,
+) -> None:
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = session_start(
+                driver,
+                out_dir=out_dir,
+                pkg=pkg,
+                record=record,
+                max_seconds=max_seconds,
+                bit_rate=bit_rate,
+                size=size,
+            )
+        rec_note = " recording=on" if res["recording"] else ""
+        pkg_note = f" pkg={pkg}" if pkg else ""
+        msg = f"session started out={res['out_dir']}{pkg_note}{rec_note}"
+        _emit_ok(ctx, "session.start", res, msg, device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "session.start", err)
+
+
+@cmd_session.command("status")
+@click.pass_obj
+def cmd_session_status(ctx: CliContext) -> None:
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = session_status(driver)
+        text = (
+            f"active out={res['out_dir']} elapsed={res['elapsed_sec']}s recording={res['recording_active']}"
+            if res["active"]
+            else "inactive"
+        )
+        _emit_ok(ctx, "session.status", res, text, device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "session.status", err)
+
+
+@cmd_session.command("stop")
+@click.argument("out_dir", type=click.Path(path_type=Path), required=False, default=None)
+@click.pass_obj
+def cmd_session_stop(ctx: CliContext, out_dir: Path | None) -> None:
+    try:
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = session_stop(driver, out_dir_override=out_dir)
+        _emit_ok(ctx, "session.stop", res, format_session_summary(res), device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "session.stop", err)
+
+
+@cli.group("macro")
+def cmd_macro() -> None:
+    """Record CLI actions into a JSON macro and replay them with zero LLM turns."""
+
+
+@cmd_macro.command("start")
+@click.argument("out_path", type=click.Path(path_type=Path))
+@click.option("--overwrite", is_flag=True, help="Overwrite output macro file if it already exists.")
+@click.pass_obj
+def cmd_macro_start(ctx: CliContext, out_path: Path, overwrite: bool) -> None:
+    try:
+        _, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = macro_start(store, out_path=out_path, overwrite=overwrite)
+        _emit_ok(ctx, "macro.start", res, f"recording macro -> {res['output_path']}", device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "macro.start", err)
+
+
+@cmd_macro.command("status")
+@click.pass_obj
+def cmd_macro_status(ctx: CliContext) -> None:
+    try:
+        _, dev, store, _ = _make_driver(ctx)
+        res = macro_status(store)
+        text = f"recording -> {res['output_path']} ({res['step_count']} steps)" if res["active"] else "inactive"
+        _emit_ok(ctx, "macro.status", res, text, device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "macro.status", err)
+
+
+@cmd_macro.command("stop")
+@click.option("--discard", is_flag=True, help="Discard recorded steps without writing the macro file.")
+@click.option("--overwrite", is_flag=True, help="Allow overwriting destination file if created during recording.")
+@click.option("--allow-truncated", is_flag=True, help="Allow saving even if steps past the 100-step cap were dropped.")
+@click.pass_obj
+def cmd_macro_stop(ctx: CliContext, discard: bool, overwrite: bool, allow_truncated: bool) -> None:
+    try:
+        _, dev, store, _ = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            res = macro_stop(store, discard=discard, overwrite=overwrite, allow_truncated=allow_truncated)
+        text = (
+            f"discarded macro ({res['step_count']} steps)"
+            if discard
+            else f"saved macro {res['output_path']} ({res['step_count']} steps)"
+        )
+        _emit_ok(ctx, "macro.stop", res, text, device=dev.serial)
+    except PhontrolError as err:
+        _emit_error(ctx, "macro.stop", err)
+
+
+@cmd_macro.command("run")
+@click.argument("path", type=click.Path(path_type=Path))
+@click.option("--dry-run", is_flag=True, help="Validate and inspect macro steps without touching the device.")
+@click.option("--continue-on-error", is_flag=True, help="Continue running remaining steps if one fails.")
+@click.pass_obj
+def cmd_macro_run(ctx: CliContext, path: Path, dry_run: bool, continue_on_error: bool) -> None:
+    try:
+        if dry_run:
+            report, _ = macro_run(driver=None, path=path, dry_run=True)
+            _emit_ok(
+                ctx,
+                "macro.run",
+                report,
+                f"dry-run ok: {report['step_count']} steps in {report['path']}",
+                device=None,
+            )
+            return
+        _, dev, store, driver = _make_driver(ctx)
+        with store.lock(timeout=ctx.lock_timeout):
+            report, exit_code = macro_run(
+                driver=driver,
+                path=path,
+                dry_run=False,
+                continue_on_error=continue_on_error,
+            )
+        if exit_code != 0:
+            if ctx.as_json:
+                click.echo(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "command": "macro.run",
+                            "device": dev.serial,
+                            "data": report,
+                            "error": {
+                                "code": "macro_failed",
+                                "message": f"Macro had {report['failed']} failed step(s) out of {report['executed']}.",
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                click.echo(
+                    f"macro failed ({report['failed']}/{report['executed']} steps failed)",
+                    err=True,
+                )
+            raise SystemExit(exit_code)
+        _emit_ok(
+            ctx,
+            "macro.run",
+            report,
+            f"macro ok ({report['executed']}/{report['total']} steps)",
+            device=dev.serial,
+        )
+    except PhontrolError as err:
+        _emit_error(ctx, "macro.run", err)
 
 
 @cli.command("shell", context_settings={"ignore_unknown_options": True})

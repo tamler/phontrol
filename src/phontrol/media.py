@@ -17,7 +17,9 @@ from PIL import Image, ImageChops, ImageStat
 
 from phontrol.adb import AdbClient, validate_device_path
 from phontrol.errors import PhontrolError, ValidationError
+from phontrol.screen import Element
 from phontrol.state import DeviceStateStore
+from phontrol.vision import draw_annotations, draw_grid_overlay, parse_crop_rect
 
 GALLERY_DIR = "/sdcard/DCIM/Phontrol"
 RECORD_REMOTE_DIR = "/sdcard/Download"
@@ -34,9 +36,12 @@ class ShotResult:
     scale: float
     is_blank_frame: bool
     raw: bool
+    crop_box: tuple[int, int, int, int] | None = None
+    grid: bool = False
+    annotations: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "path": str(self.path),
             "device_size": [self.device_width, self.device_height],
             "image_size": [self.image_width, self.image_height],
@@ -44,6 +49,14 @@ class ShotResult:
             "is_blank_frame": self.is_blank_frame,
             "raw": self.raw,
         }
+        if self.crop_box is not None:
+            data["crop_box"] = list(self.crop_box)
+        if self.grid:
+            data["grid"] = True
+        if self.annotations is not None:
+            data["annotations"] = self.annotations
+            data["annotation_count"] = len(self.annotations)
+        return data
 
 
 def is_blank_image(img: Image.Image) -> bool:
@@ -87,7 +100,17 @@ def take_screenshot(
     quality: int = 80,
     raw: bool = False,
     timeout: float = 12.0,
+    crop: str | None = None,
+    grid: bool = False,
+    grid_step: int = 200,
+    annotate_elements: list[Element] | None = None,
 ) -> ShotResult:
+    if raw and (crop is not None or grid or annotate_elements is not None):
+        raise ValidationError(
+            "raw_incompatible",
+            "--raw saves unmodified PNG bytes and cannot be combined with --crop, --grid, or --annotate.",
+        )
+
     img, png_bytes = capture_pil_image(adb, serial, timeout=timeout)
     dev_w, dev_h = img.size
     blank = is_blank_image(img)
@@ -106,14 +129,30 @@ def take_screenshot(
             raw=True,
         )
 
+    crop_box: tuple[int, int, int, int] | None = None
+    origin = (0, 0)
+    work_img = img
+    if crop is not None:
+        crop_box = parse_crop_rect(crop, dev_w, dev_h)
+        origin = (crop_box[0], crop_box[1])
+        work_img = img.crop(crop_box)
+
     scale = 1.0
-    if max_dim > 0 and max(dev_w, dev_h) > max_dim:
-        scale = max_dim / float(max(dev_w, dev_h))
-        new_w = max(1, int(round(dev_w * scale)))
-        new_h = max(1, int(round(dev_h * scale)))
-        out_img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    src_w, src_h = work_img.size
+    if max_dim > 0 and max(src_w, src_h) > max_dim:
+        scale = max_dim / float(max(src_w, src_h))
+        new_w = max(1, int(round(src_w * scale)))
+        new_h = max(1, int(round(src_h * scale)))
+        out_img = work_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
     else:
-        out_img = img
+        out_img = work_img
+
+    if grid:
+        out_img = draw_grid_overlay(out_img, step=grid_step, scale=scale, origin=origin)
+
+    annotations: list[dict[str, Any]] | None = None
+    if annotate_elements is not None:
+        out_img, annotations = draw_annotations(out_img, annotate_elements, scale=scale, origin=origin)
 
     suffix = out_path.suffix.lower()
     if suffix in (".jpg", ".jpeg"):
@@ -130,6 +169,9 @@ def take_screenshot(
         scale=scale,
         is_blank_frame=blank,
         raw=False,
+        crop_box=crop_box,
+        grid=grid,
+        annotations=annotations,
     )
 
 
@@ -271,6 +313,10 @@ def push_media(
 
     local_size = local_path.stat().st_size
     adb.push_file(serial, local_path, target)
+    if gallery and overwrite:
+        # `adb push` preserves the host file's historical mtime; stamp current device time
+        # so MediaStore's `date_modified` reflects this overwrite rather than an old local mtime.
+        adb.shell_args(serial, ["touch", target], timeout=6.0, check=False)
 
     result: dict[str, object] = {
         "local_path": str(local_path),

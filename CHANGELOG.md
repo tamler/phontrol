@@ -2,6 +2,26 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Direct Media & Text Sharing (`phontrol share`):** Pushes local media via MediaStore (updating device mtime so overwrites index reliably) and fires `ACTION_SEND` with a verified `content://media/...` URI + `--grant-read-uri-permission` directly to a target package (`--to`), or shares text-only payloads. Checks both stdout and stderr so Android 11 unresolved intents fail cleanly.
+- **Set-of-Mark Vision & Template Matching:**
+  - `phontrol shot --annotate [--ocr] [--grid] [--grid-step N] [--crop X,Y,W,H]` draws numbered `[ref]` / OCR bounding boxes and device-pixel coordinate grids directly onto screenshots.
+  - `phontrol find-image <template.png> [--threshold 0.85] [--crop X,Y,W,H] [--scales 1.0] [--tap] [--long MS]` locates icon/sprite templates using pure-Pillow coarse-to-fine Normalized Cross-Correlation (zero extra dependencies).
+- **Visual Transition Waits & Hold Gesture:**
+  - `phontrol hold <ref|x,y> [--ms 1000]` dedicated press-and-hold command (also supported in `batch`).
+  - `phontrol wait --change [--crop X,Y,W,H]` waits for pixel change from an immediate initial baseline; `--crop` also narrows `--stable-frame` to a specific region (e.g. an export progress bar).
+- **Unattended Popup & 2FA Helpers:**
+  - `phontrol popup dismiss [--policy allow|deny|dismiss] [--max 3] [--dry-run]` safely handles Android permission controllers and modal nag dialogs without clicking destructive controls or ordinary app-bar buttons.
+  - `phontrol otp [--from SENDER] [--pkg PKG] [--since-now] [--timeout 30]` extracts 4–10 digit verification codes from active or incoming notifications while filtering card/account/year/phone noise.
+- **Game QA Sessions & Device Condition Simulation:**
+  - `phontrol session start|status|stop` bundles `video.mp4`, `vitals.json` (`gfxinfo` + `meminfo` + battery/thermals), dedicated `crash_only` `crashes.json`, `logs.txt`, `last_screen.txt`, `last_screen.png`, and `summary.json` (`ok` / `crash_detected` / `incomplete`).
+  - `phontrol net status|wifi|data|offline|online|reset` (with wireless TCP/IP and mDNS TLS ADB safety guard) and `phontrol battery status|set|reset` (zero-root battery mocking).
+- **Macro Record & Replay (`phontrol macro start|status|stop|run`):** Records CLI actions into a `batch`-compatible JSON file (up to 100 steps, with truncation and overwrite guards) and replays them with zero LLM turns.
+- **Batch v0.3 actions:** Added `hold`, `share`, `find_image` (fail-closed on miss unless `allow_miss: true`), `popup_dismiss`, `net`, `battery`, plus `wait` (`change`, `crop`) and `shot` (`annotate`, `grid`, `crop`).
+- **PyPI Trusted Publishing workflow:** Added `.github/workflows/publish.yml` for automated OIDC PyPI releases.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

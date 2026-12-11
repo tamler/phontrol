@@ -28,7 +28,9 @@ Most phone-control tools either inject thousands of tokens of MCP tool definitio
 | **Compact `[ref]` + delta diffs** | Yes (`[1.4]`, `+`/`-`/`~`, `no change`) | Rarely (raw XML dumps) | Yes |
 | **Local OCR for games / canvases** | Apple Vision (macOS) + Tesseract fallback | Usually none | Desktop-app dependent |
 | **Clipboard-free Unicode + emoji** | Yes (`AdbKeyboard` base64 broadcast) | Often breaks on emojis | Companion app |
-| **Turn-savers (`tap-text`, `read-list`, `batch`)** | Built-in | Manual multi-turn loops | Partial |
+| **Turn-savers (`tap-text`, `read-list`, `batch`, `macro`)** | Built-in (+ zero-token replay) | Manual multi-turn loops | Partial |
+| **Visual vision helpers (`shot --annotate --grid`, `find-image`)** | Built-in (pure Pillow) | Raw screenshots only | Raw screenshots only |
+| **Unattended helpers (`share`, `popup dismiss`, `otp`, `session`)** | Built-in | None | None |
 
 ## What an Agent Actually Sees
 
@@ -92,35 +94,42 @@ uv tool install --editable .
 
 ## Common Workflows
 
-### Game Testing (No Accessibility Tree)
+### Game Testing & QA Bundles (No Accessibility Tree)
 ```bash
 phontrol app install ./game-debug.apk
+phontrol session start ./qa-run --pkg com.studio.game --record
 phontrol app launch com.studio.game
 phontrol rotate landscape
 phontrol wait --stable-frame --timeout 20
-phontrol screen --ocr-auto --shot /tmp/game.jpg
-phontrol tap-text "PLAY" --ocr
-phontrol record start /tmp/bug.mp4 --time-limit 60
-phontrol record stop
-phontrol logs com.studio.game --crash-only
-phontrol vitals --pkg com.studio.game
+phontrol shot /tmp/game-grid.png --annotate --grid
+phontrol find-image ./play_btn.png --tap
+phontrol hold 360,780 --ms 1500
+phontrol net offline && phontrol wait --text "Offline" --ocr && phontrol net reset
+phontrol session stop   # writes video.mp4, vitals.json, crashes.json, logs.txt, summary.json
 ```
 
 ### Video & Social Posting
 ```bash
-# Push MP4 so gallery pickers (TikTok, CapCut, X, Photos) see it immediately
-phontrol push ./clip.mp4 --gallery
+# Push clip via MediaStore and open target app composer via ACTION_SEND in one command
+phontrol share ./clip.mp4 --to com.zhiliaoapp.musically --text "New build live #fyp 🔥"
 
-# Drive the app with minimal turns
-phontrol tap-text "Next" --ocr-fallback
-phontrol type "New build live #fyp 🔥" --ref 1.8 --enter
-phontrol wait --text "Posted" --timeout 60
-phontrol notifications
+# Handle any permission/nag sheets, wait for upload transition, and check notifications/OTPs
+phontrol popup dismiss --policy allow
+phontrol wait --change --crop 0,120,720,300 --timeout 60
+phontrol otp --since-now --timeout 30
 ```
 
-### Multi-Step Batching & List Scraping
+### Zero-Token Macros, Batching & List Scraping
 ```bash
-# Run a validated JSON sequence under a single per-device lock
+# Record any workflow once and replay deterministically with zero LLM turns
+phontrol macro start ./launch-game.json
+phontrol app launch com.studio.game
+phontrol wait --stable-frame --timeout 20
+phontrol tap-text "PLAY" --ocr
+phontrol macro stop
+phontrol macro run ./launch-game.json
+
+# Or pipe a validated JSON batch directly
 echo '[
   {"action": "app_launch", "package": "com.android.settings"},
   {"action": "wait", "settle": true},
@@ -140,21 +149,21 @@ phontrol read-list --max-screens 5
 
 ## Support Matrix
 
-| Surface | Status in `v0.2.0` |
+| Surface | Status in `v0.3.0` |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) — Python 3.12, 3.13, 3.14, 3.15** | Verified in CI & locally (native Apple Vision OCR) |
 | **Ubuntu Linux — Python 3.12, 3.13, 3.14** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 (`arm64-v8a`) over USB-C** | Core controls + `doctor`/`notifications` verified live; v0.2 mutating helpers covered by unit tests |
+| **Android 11 (`arm64-v8a`) over USB-C** | Core controls + read-only checks verified live; mutating v0.2/v0.3 workflows covered by unit tests |
 | **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
 
-*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Third-party apps are automated through generic Android UI, MediaStore, and `ACTION_VIEW` intents rather than private app APIs.
+*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Third-party apps are automated through generic Android UI, MediaStore, `ACTION_VIEW`, and `ACTION_SEND` intents rather than private app APIs.
 
 ## Command Reference
 
 Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
-<summary><b>All 25 Commands & Exit Codes</b></summary>
+<summary><b>All 34 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
@@ -163,21 +172,30 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `devices` / `status` | List attached ADB devices / inspect foreground app, size, rotation, lock state |
 | `screen [--diff] [--session S] [--ocr\|--ocr-auto] [--max-elements N\|--all] [--shot PATH]` | Compact UI tree (`[epoch.n]`) + optional OCR + delta diffs |
 | `tap <ref\|x,y> [--long MS] [--double] [--verify/--no-verify] [--strict-bounds]` | Tap or long-press verified ref or coordinates |
+| `hold <ref\|x,y> [--ms 1000] [--verify/--no-verify]` | Dedicated press-and-hold gesture (games, drag handles, hold-to-record) |
 | `tap-text <query> [--exact] [--ocr\|--ocr-fallback] [--index N] [--long MS] [--double]` | Find & tap text in one turn (fail-closed if ambiguous) |
+| `find-image <template.png> [--threshold 0.85] [--crop X,Y,W,H] [--scales 1.0] [--tap]` | Pure-Pillow coarse-to-fine NCC icon/sprite matcher |
 | `read-list [--direction down\|up] [--max-screens 5] [--max-items 200]` | Scroll a list and collect overlap-deduplicated items in one call |
-| `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of steps under one device lock |
+| `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps under one device lock |
+| `macro <start\|status\|stop\|run>` | Record CLI commands to JSON and replay them deterministically with zero LLM turns |
 | `swipe` / `drag` / `scroll` | Touch gestures and directional scrolling |
 | `type <text> [--ref R] [--clear] [--enter] [--allow-ascii-fallback]` | Clipboard-free Unicode/emoji typing via `AdbKeyboard` |
 | `key <home\|back\|enter\|recents\|power\|volup\|voldown\|KEYCODE_*>` | Press hardware/navigation key |
 | `open <uri> [--mime M] [--pkg P]` | Open URL, deep link, or `content://` URI via `ACTION_VIEW` |
-| `wait [--text S] [--gone S] [--pkg P] [--settle] [--stable-frame] [--ocr] [--timeout 30]` | Wait with monotonic deadline (exit `3` on timeout) |
-| `shot <out.jpg> [--max-dim 1280] [--quality 80] [--raw]` | Capture resized JPEG or raw PNG; reports `device_size`, `image_size`, `scale` |
+| `share [file] [--to PKG] [--text S] [--mime M]` | Push via MediaStore and share media/text straight into an app (`ACTION_SEND`) |
+| `popup dismiss [--policy allow\|deny\|dismiss] [--max 3] [--dry-run]` | Safely dismiss Android permission controllers and modal nag dialogs |
+| `otp [--from S] [--pkg P] [--since-now] [--timeout 30]` | Extract 4–10 digit verification codes from active or incoming notifications |
+| `wait [--text S] [--gone S] [--pkg P] [--settle] [--stable-frame\|--change] [--crop X,Y,W,H] [--ocr]` | Wait with monotonic deadline (exit `3` on timeout) |
+| `shot <out> [--annotate] [--ocr] [--grid] [--grid-step 200] [--crop X,Y,W,H] [--raw]` | Capture screenshot with optional Set-of-Mark `[ref]` boxes, coordinate grid, and crop |
 | `ocr <image_path>` | Run local OCR (Apple Vision or Tesseract fallback) on a local image |
 | `push <local> [remote] [--gallery] [--overwrite]` / `pull` | Push/pull files; `--gallery` verifies MediaStore indexing and returns `content://` URI |
 | `app <install\|uninstall\|launch\|stop\|clear\|list\|current>` | Full app lifecycle management |
 | `notifications [--max 30] [--pkg P] [--redact]` | Read active posted notifications |
 | `clipboard <get\|set>` | Explicit opt-in clipboard get/set |
 | `rotate <auto\|portrait\|landscape\|0\|90\|180\|270>` / `theme <light\|dark\|auto>` | Orientation & dark/light mode switching with readback |
+| `net <status\|wifi\|data\|offline\|online\|reset>` | Inspect or simulate Wi-Fi, mobile data, and offline mode (guards wireless ADB) |
+| `battery <status\|set\|reset>` | Inspect or mock battery level/charging state for QA without root |
+| `session <start\|status\|stop>` | Managed QA bundle (`video.mp4`, `vitals.json`, `crashes.json`, `logs.txt`, `summary.json`) |
 | `logs <pkg> [--since 60] [--lines 120] [--level I] [--crash-only] [--strict-attribution]` | Multi-process + crash + ANR attributed `logcat` |
 | `vitals [--pkg PKG]` | Battery, thermals, display, memory PSS, and HWUI `gfxinfo` |
 | `record <start\|status\|stop\|discard>` | Durable `screenrecord` capture (1–180s) with strict ISO BMFF MP4 validation |

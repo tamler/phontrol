@@ -129,6 +129,14 @@ class DeviceStateStore:
     def wifi_path(self) -> Path:
         return self.state_dir / f"{self.device_key}.wifi.json"
 
+    @property
+    def session_path(self) -> Path:
+        return self.state_dir / f"{self.device_key}.session.json"
+
+    @property
+    def macro_path(self) -> Path:
+        return self.state_dir / f"{self.device_key}.macro.json"
+
     @contextlib.contextmanager
     def lock(self, timeout: float = 30.0) -> Iterator[None]:
         deadline = time.monotonic() + max(0.0, timeout)
@@ -301,3 +309,25 @@ class DeviceStateStore:
     def clear_wifi(self) -> None:
         if self.wifi_path.exists():
             self.wifi_path.unlink()
+
+    def load_session(self) -> dict[str, Any] | None:
+        raw, _ = read_json_optional(self.session_path)
+        return raw
+
+    def save_session(self, data: dict[str, Any]) -> None:
+        atomic_write_json(self.session_path, data)
+
+    def clear_session(self) -> None:
+        if self.session_path.exists():
+            self.session_path.unlink()
+
+    def load_macro(self) -> dict[str, Any] | None:
+        raw, _ = read_json_optional(self.macro_path)
+        return raw
+
+    def save_macro(self, data: dict[str, Any]) -> None:
+        atomic_write_json(self.macro_path, data)
+
+    def clear_macro(self) -> None:
+        if self.macro_path.exists():
+            self.macro_path.unlink()

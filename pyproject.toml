@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "phontrol"
-version = "0.2.0"
+version = "0.3.0"
 description = "Unattended, context-efficient Android phone control CLI for AI agents, game testing, and automation."
 readme = "README.md"
 license = "Apache-2.0"

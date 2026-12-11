@@ -14,7 +14,7 @@ from PIL import Image
 
 from phontrol.adb import AdbClient, ResolvedDevice, quote_shell_args, validate_package_name
 from phontrol.errors import PhontrolError, StaleRefError, ValidationError, WaitTimeoutError
-from phontrol.media import capture_pil_image, frame_mean_diff, is_blank_image
+from phontrol.media import ShotResult, capture_pil_image, frame_mean_diff, is_blank_image, take_screenshot
 from phontrol.ocr import OcrBox, run_ocr
 from phontrol.screen import (
     Element,
@@ -28,6 +28,7 @@ from phontrol.screen import (
     render_full_text,
 )
 from phontrol.state import DeviceStateStore
+from phontrol.vision import find_template_in_image, parse_crop_rect
 
 U2_IME_ID = "com.github.uiautomator2/.AdbKeyboard"
 REF_RE = re.compile(r"^(\d+)\.(\d+)$")
@@ -467,6 +468,109 @@ class PhoneDriver:
         else:
             self.adb.shell_args(self.device.serial, ["input", "tap", str(x), str(y)])
         return {"target": target, "x": x, "y": y, "long_ms": long_ms, "double": double}
+
+    def hold(
+        self,
+        target: str,
+        duration_ms: int = 1000,
+        verify: bool = True,
+        strict_bounds: bool = False,
+    ) -> dict[str, Any]:
+        """Press and hold a `[ref]` or `x,y` coordinate for `duration_ms` milliseconds."""
+        if duration_ms < 50:
+            raise ValidationError("invalid_duration", "--ms must be >= 50.")
+        res = self.tap(target=target, long_ms=duration_ms, verify=verify, strict_bounds=strict_bounds)
+        res["duration_ms"] = duration_ms
+        return res
+
+    def capture_shot(
+        self,
+        out_path: Path,
+        max_dim: int = 1280,
+        quality: int = 80,
+        raw: bool = False,
+        annotate: bool = False,
+        use_ocr: bool = False,
+        grid: bool = False,
+        grid_step: int = 200,
+        crop: str | None = None,
+    ) -> ShotResult:
+        """Capture a screenshot with optional Set-of-Mark annotations, coordinate grid, and crop."""
+        if raw and (annotate or grid or crop is not None):
+            raise ValidationError(
+                "raw_incompatible",
+                "--raw saves unmodified PNG bytes and cannot be combined with --crop, --grid, or --annotate.",
+            )
+        annotate_elements: list[Element] | None = None
+        if annotate:
+            screen_data = self.capture_screen(
+                diff=False,
+                ocr_mode="on" if use_ocr else "off",
+                max_elements=120,
+            )
+            annotate_elements = []
+            for raw_elem in (*screen_data["elements"], *screen_data["ocr"]):
+                b = raw_elem["bounds"]
+                annotate_elements.append(
+                    Element(
+                        role=str(raw_elem["role"]),
+                        label=str(raw_elem["label"]),
+                        bounds=Rect.from_dict(b),
+                        states=[str(s) for s in raw_elem.get("states", ())],
+                        source=str(raw_elem.get("source", "tree")),
+                        resource_id=str(raw_elem.get("resource_id", "")),
+                        ref=str(raw_elem.get("ref") or ""),
+                    )
+                )
+        return take_screenshot(
+            self.adb,
+            self.device.serial,
+            out_path=out_path,
+            max_dim=max_dim,
+            quality=quality,
+            raw=raw,
+            crop=crop,
+            grid=grid,
+            grid_step=grid_step,
+            annotate_elements=annotate_elements,
+        )
+
+    def find_image(
+        self,
+        template_path: Path,
+        threshold: float = 0.85,
+        crop: str | None = None,
+        scales: tuple[float, ...] = (1.0,),
+        tap: bool = False,
+        long_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Find a local PNG/JPG icon/template on the current screen and optionally tap it."""
+        if long_ms is not None and long_ms < 50:
+            raise ValidationError("invalid_duration", "--long must be >= 50 ms.")
+        if not template_path.exists() or not template_path.is_file():
+            raise ValidationError("file_not_found", f"Template image not found: {template_path}")
+
+        img, _ = capture_pil_image(self.adb, self.device.serial, timeout=12.0)
+        res = find_template_in_image(
+            haystack=img,
+            template_path=template_path,
+            threshold=threshold,
+            crop=crop,
+            scales=scales,
+        )
+        tapped = False
+        if tap and res["found"]:
+            cx, cy = int(res["center"][0]), int(res["center"][1])
+            if long_ms is not None:
+                self.adb.shell_args(
+                    self.device.serial,
+                    ["input", "swipe", str(cx), str(cy), str(cx), str(cy), str(long_ms)],
+                )
+            else:
+                self.adb.shell_args(self.device.serial, ["input", "tap", str(cx), str(cy)])
+            tapped = True
+        res["tapped"] = tapped
+        return res
 
     def swipe(self, start: str, end: str, duration_ms: int = 300) -> dict[str, Any]:
         x1, y1 = parse_coord(start)
@@ -1157,6 +1261,8 @@ class PhoneDriver:
         pkg: str | None = None,
         settle: bool = False,
         stable_frame: bool = False,
+        change: bool = False,
+        crop: str | None = None,
         use_ocr: bool = False,
         allow_blank: bool = False,
         samples: int = 3,
@@ -1165,15 +1271,23 @@ class PhoneDriver:
         timeout: float = 30.0,
         deadline: float | None = None,
     ) -> dict[str, Any]:
-        if not any([text, gone, pkg, settle, stable_frame]):
+        if not any([text, gone, pkg, settle, stable_frame, change]):
             raise ValidationError(
                 "missing_predicate",
-                "Specify at least one wait predicate: --text, --gone, --pkg, --settle, or --stable-frame.",
+                "Specify at least one wait predicate: --text, --gone, --pkg, --settle, --stable-frame, or --change.",
+            )
+        if change and stable_frame:
+            raise ValidationError(
+                "conflicting_predicates",
+                "--change and --stable-frame cannot be combined in the same wait.",
             )
         if pkg:
             validate_package_name(pkg)
         if samples < 1:
             raise ValidationError("invalid_samples", "--samples must be >= 1.")
+        if crop is not None:
+            # Validate crop syntax up front before entering poll loop.
+            parse_crop_rect(crop, 100_000, 100_000)
 
         mono_deadline = deadline if deadline is not None else (time.monotonic() + timeout)
         started = time.monotonic()
@@ -1181,7 +1295,25 @@ class PhoneDriver:
         streak = 0
         prev_tree_sig: tuple[str, ...] | None = None
         prev_frame: Image.Image | None = None
+        baseline_frame: Image.Image | None = None
         last_state: dict[str, object] = {}
+
+        if change:
+            # Capture visual baseline immediately so combined predicates (e.g. --text + --change)
+            # detect changes relative to when `wait` started, not after --text already rendered.
+            init_rem = mono_deadline - time.monotonic()
+            if init_rem > 0:
+                try:
+                    init_frame, _ = capture_pil_image(self.adb, self.device.serial, timeout=min(init_rem, 8.0))
+                    if crop is not None:
+                        init_box = parse_crop_rect(crop, init_frame.size[0], init_frame.size[1])
+                        init_frame = init_frame.crop(init_box)
+                    if allow_blank or not is_blank_image(init_frame):
+                        baseline_frame = init_frame
+                except ValidationError:
+                    raise
+                except PhontrolError as exc:
+                    last_state["last_error"] = exc.code
 
         while True:
             remaining = mono_deadline - time.monotonic()
@@ -1261,17 +1393,20 @@ class PhoneDriver:
                         streak = 0
                     prev_tree_sig = curr_tree_sig
 
-                if predicates_ok and stable_frame:
+                if predicates_ok and (stable_frame or change):
                     frame_rem = mono_deadline - time.monotonic()
                     if frame_rem <= 0:
                         continue
                     curr_frame, _ = capture_pil_image(self.adb, self.device.serial, timeout=min(frame_rem, 8.0))
+                    if crop is not None:
+                        crop_box = parse_crop_rect(crop, curr_frame.size[0], curr_frame.size[1])
+                        curr_frame = curr_frame.crop(crop_box)
                     if not allow_blank and is_blank_image(curr_frame):
                         predicates_ok = False
                         streak = 0
                         prev_frame = None
                         last_state["last_error"] = "blank_frame"
-                    else:
+                    elif stable_frame:
                         if prev_frame is not None:
                             diff_val = frame_mean_diff(prev_frame, curr_frame)
                             last_state["frame_diff"] = round(diff_val, 3)
@@ -1280,6 +1415,16 @@ class PhoneDriver:
                         else:
                             streak = 0
                         prev_frame = curr_frame
+                    elif change:
+                        if baseline_frame is None:
+                            baseline_frame = curr_frame
+                            predicates_ok = False
+                            last_state["frame_diff"] = 0.0
+                        else:
+                            diff_val = frame_mean_diff(baseline_frame, curr_frame)
+                            last_state["frame_diff"] = round(diff_val, 3)
+                            if diff_val < threshold:
+                                predicates_ok = False
 
                 if time.monotonic() > mono_deadline:
                     raise WaitTimeoutError(
@@ -1299,6 +1444,8 @@ class PhoneDriver:
                 else:
                     streak = 0
 
+            except ValidationError:
+                raise
             except PhontrolError as exc:
                 streak = 0
                 prev_tree_sig = None
