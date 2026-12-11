@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 340" width="1000" height="340" role="img" aria-label="phontrol — Unattended Android phone control CLI for AI agents">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="termBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="100%" stop-color="#0d1322"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="2" y="2" width="996" height="336" rx="18" fill="url(#bg)" stroke="#1f2937" stroke-width="2"/>
+
+  <!-- Accent bar -->
+  <rect x="38" y="40" width="46" height="5" rx="2.5" fill="url(#accent)"/>
+
+  <!-- Left column -->
+  <text x="38" y="94" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.2">phontrol</text>
+
+  <text x="38" y="130" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="500">Unattended Android control CLI for AI agents.</text>
+  <text x="38" y="154" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14">Zero MCP schema bloat. Built for apps, games &amp; video.</text>
+
+  <!-- Feature pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600">
+    <rect x="38" y="182" width="128" height="28" rx="14" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45"/>
+    <text x="102" y="200" text-anchor="middle" fill="#6ee7b7">[ref] + diffs</text>
+
+    <rect x="176" y="182" width="164" height="28" rx="14" fill="#0c2233" stroke="#38bdf8" stroke-opacity="0.45"/>
+    <text x="258" y="200" text-anchor="middle" fill="#7dd3fc">Vision / Tesseract</text>
+
+    <rect x="38" y="220" width="174" height="28" rx="14" fill="#1e1b33" stroke="#a78bfa" stroke-opacity="0.45"/>
+    <text x="125" y="238" text-anchor="middle" fill="#c4b5fd">Unicode + Emoji IME</text>
+
+    <rect x="222" y="220" width="118" height="28" rx="14" fill="#1f2937" stroke="#64748b" stroke-opacity="0.45"/>
+    <text x="281" y="238" text-anchor="middle" fill="#e2e8f0">Apache-2.0</text>
+  </g>
+
+  <!-- Install box -->
+  <rect x="38" y="268" width="388" height="36" rx="8" fill="#090d16" stroke="#1f2937"/>
+  <text x="52" y="290" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">$</text>
+  <text x="66" y="290" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2">uv tool install git+https://github.com/tamler/phontrol</text>
+
+  <!-- Right column: Terminal window -->
+  <rect x="454" y="28" width="514" height="284" rx="12" fill="url(#termBg)" stroke="#243045" stroke-width="1.5"/>
+  <!-- Window chrome -->
+  <circle cx="476" cy="48" r="5" fill="#ef4444" fill-opacity="0.85"/>
+  <circle cx="494" cy="48" r="5" fill="#f59e0b" fill-opacity="0.85"/>
+  <circle cx="512" cy="48" r="5" fill="#10b981" fill-opacity="0.85"/>
+  <text x="711" y="52" text-anchor="middle" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">phontrol — zsh</text>
+  <line x1="454" y1="66" x2="968" y2="66" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Terminal lines -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2">
+    <text x="472" y="92" fill="#34d399">$ <tspan fill="#f8fafc">phontrol screen --ocr-auto</tspan></text>
+    <text x="472" y="112" fill="#64748b">screen 720x1560 · com.studio.game (full)</text>
+    <text x="472" y="132" fill="#7dd3fc">[1.1] <tspan fill="#cbd5e1">button "Settings" @672,126</tspan></text>
+    <text x="472" y="152" fill="#fbbf24">ocr <tspan fill="#fef3c7">"PLAY GAME"</tspan> <tspan fill="#94a3b8">@360,553</tspan></text>
+    <text x="472" y="172" fill="#fbbf24">ocr <tspan fill="#fef3c7">"SCORE 999"</tspan> <tspan fill="#94a3b8">@360,750</tspan></text>
+
+    <text x="472" y="201" fill="#34d399">$ <tspan fill="#f8fafc">phontrol tap-text "PLAY GAME" --ocr</tspan></text>
+    <text x="472" y="220" fill="#94a3b8">tapped (ocr) 'PLAY GAME' @360,553</text>
+
+    <text x="472" y="249" fill="#34d399">$ <tspan fill="#f8fafc">phontrol type "hello #fyp 🔥" --enter</tspan></text>
+    <text x="472" y="268" fill="#94a3b8">typed 12 chars (adb_keyboard_b64)</text>
+
+    <text x="472" y="294" fill="#34d399">$ <tspan fill="#f8fafc">phontrol screen --diff</tspan> <tspan fill="#34d399">→ +1 / -1 lines</tspan></text>
+  </g>
+</svg>

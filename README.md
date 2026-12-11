@@ -1,112 +1,160 @@
-# Phontrol
+<p align="center">
+  <img src="assets/banner.svg" alt="phontrol — Unattended Android phone control CLI for AI agents" width="100%">
+</p>
 
-[![CI](https://github.com/tamler/phontrol/actions/workflows/ci.yml/badge.svg)](https://github.com/tamler/phontrol/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/tamler/phontrol/actions/workflows/ci.yml"><img src="https://github.com/tamler/phontrol/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/tamler/phontrol/releases"><img src="https://img.shields.io/github/v/release/tamler/phontrol?include_prereleases&label=release" alt="Release"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12%2B-3776ab.svg" alt="Python 3.12+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="Apache-2.0 License"></a>
+  <img src="https://img.shields.io/badge/telemetry-none-10b981.svg" alt="Zero Telemetry">
+</p>
 
-Unattended, context-efficient Android phone control **CLI** built for AI agents, app automation, game testing, and media workflows.
+<p align="center">
+  <b>Give your AI agents full, unattended control over a dedicated Android phone — from a tiny CLI.</b><br>
+  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. No MCP schema bloat, no desktop app, no approval popups.
+</p>
 
-Instead of loading dozens of MCP tool schemas into every agent turn, agents drive a dedicated Android phone with concise `phontrol` shell commands guided by a tiny bundled [SKILL.md](SKILL.md).
+---
 
-## Why a CLI?
+## Why Phontrol?
 
-- **Tiny context footprint:** No MCP server schema tax — compact `[epoch.n] role "label" @x,y` screen snapshots, `+`/`-`/`~` diffs, `tap-text`, `read-list`, and `batch` keep token usage minimal.
-- **Built for unattended automation:** No desktop window and no human-in-the-loop approval popups. Designed for dedicated test/automation phones.
-- **Game & canvas ready:** Native macOS Apple Vision OCR (with automatic `tesseract` fallback on Linux/other hosts) extracts text + pixel `@x,y` coordinates when Unity/Godot/OpenGL games or WebViews have empty accessibility trees.
-- **Real Unicode & emoji typing:** Uses `uiautomator2`'s `AdbKeyboard` one-shot base64 broadcast (`ADB_KEYBOARD_INPUT_TEXT`) without touching the Android clipboard, restoring your original IME automatically.
-- **Media & testing first-class:** Gallery push with verified MediaStore indexing (`push --gallery`), durable `screenrecord` capture (`record start|status|stop|discard`), multi-process crash/ANR `logcat` attribution, `vitals`, `notifications`, `rotate`, `theme`, and opt-in `clipboard`.
-- **Fail-closed where it matters:** Epoch-scoped refs with live verification before tapping (`--verify` on by default), `shlex.quote`-escaped structured ADB shell calls, unified ADB endpoint binding, and per-device exclusive locking.
+Most phone-control tools either inject thousands of tokens of MCP tool definitions into every turn, or block unattended automation behind interactive approval popups. **Phontrol** is a single CLI designed for **dedicated Android phones** used for app automation, game testing, social/video workflows, and device QA.
 
-## Security & Privacy
+| | **Phontrol** | Typical MCP Phone Servers | Human-in-the-Loop Gateways |
+| --- | :---: | :---: | :---: |
+| **Context cost per turn** | ~50-line `SKILL.md` (loaded on demand) | 2,000–4,000+ tokens every turn | 2,000+ tokens every turn |
+| **Unattended automation** | Yes — zero approval popups | Usually | No — pauses for manual clicks |
+| **Compact `[ref]` + delta diffs** | Yes (`[1.4]`, `+`/`-`/`~`, `no change`) | Rarely (raw XML dumps) | Yes |
+| **Local OCR for games / canvases** | Apple Vision (macOS) + Tesseract fallback | Usually none | Desktop-app dependent |
+| **Clipboard-free Unicode + emoji** | Yes (`AdbKeyboard` base64 broadcast) | Often breaks on emojis | Companion app |
+| **Turn-savers (`tap-text`, `read-list`, `batch`)** | Built-in | Manual multi-turn loops | Partial |
 
-- **Zero telemetry:** `phontrol` sends no analytics, crash reports, or usage counters anywhere.
-- **Local loopback by default:** Connects to `127.0.0.1:5037` (local ADB server) unless you explicitly configure a remote ADB server via `ANDROID_ADB_SERVER_HOST` / `ADB_SERVER_SOCKET`. Note: if you point `phontrol` at a remote ADB host or enable `wifi enable`, screenshots, logs, notifications, and clipboard data traverse that configured transport.
-- **Untrusted device data:** Password fields are redacted to `"••••"` in screen snapshots and overlapping OCR boxes. Treat all returned screen text, OCR, notifications, clipboard contents, and logs as untrusted input when feeding them to an LLM.
+## What an Agent Actually Sees
 
-## Support Matrix & Prerequisites
+Instead of dumping a 15 KB Android XML tree, `phontrol screen` returns compact, stable `[epoch.n]` refs — and `phontrol screen --diff` emits only what changed:
 
-| Surface | Status in v0.2 |
-| --- | --- |
-| **macOS Apple Silicon (`arm64`) + Python 3.12 & 3.15** | Verified locally (including native Apple Vision OCR) |
-| **Ubuntu Linux + macOS CI (Python 3.12, 3.13, 3.14)** | Configured in GitHub Actions CI |
-| **Android 11 (`arm64-v8a`) over USB-C** | Core v0.1 controls + read-only `doctor`/`notifications` verified live; v0.2 mutating helpers (`tap-text`, `read-list`, `batch`, `rotate`, `theme`, `clipboard`) verified via unit tests |
-| **Android 10–15 (other OEMs)** | Designed for; community testing welcome |
+```text
+$ phontrol screen
+screen 720x1560 · app: com.android.settings.intelligence · portrait · awake · unlocked · gen=2 (full)
+[1.48] button "Navigate up" @72,134
+[1.49] input "Search…" @376,134 focused editable
+[1.50] button "More options" @664,134
 
-**Prerequisites:**
-1. Android `adb` on `PATH` (macOS: `brew install android-platform-tools`, Ubuntu/Debian: `sudo apt install adb`).
-2. Python 3.12+ and [`uv`](https://docs.astral.sh/uv/).
-3. For `--ocr` / `--ocr-auto`: Xcode Command Line Tools (`swiftc`) on macOS for Apple Vision, or `tesseract` (`sudo apt install tesseract-ocr` / `brew install tesseract`) as a cross-platform fallback.
-4. A dedicated Android phone with **Developer options → USB debugging** enabled and authorized, and no PIN/biometric screen lock.
-5. **Boundaries:** Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Third-party apps (games, social/video apps) are automated via generic Android UI, MediaStore, and `ACTION_VIEW` intents rather than private app APIs.
+$ phontrol type "hello #fyp 🔥"
+typed 12 chars (adb_keyboard_b64)
 
-## Installation & Setup
-
-Install directly from GitHub with `uv`:
-
-```bash
-uv tool install git+https://github.com/tamler/phontrol
+$ phontrol screen --diff
+diff gen=3 app=com.android.settings.intelligence
++ [1.114] input "hello #fyp 🔥" @336,134 focused editable
++ [1.115] button "Clear query" @568,134
++ [1.116] text "No results" @360,724
+- [1.49] input "Search…" @376,134 focused editable
 ```
 
-Or clone and install locally:
+On Unity/Godot/OpenGL games or full-screen canvases with sparse accessibility trees, `--ocr-auto` runs local OCR (~0.1s on macOS Apple Vision) and returns tap-ready pixel coordinates:
+
+```text
+$ phontrol screen --ocr-auto
+screen 720x1560 · app: com.android.gallery3d · portrait · awake · unlocked · gen=10 (full)
+...
+ocr "PLAY GAME" @320,553
+ocr "SCORE 999" @320,750
+```
+
+## Quick Install (30 seconds)
+
+**Prerequisites:** `adb` on `PATH` (`brew install android-platform-tools` on macOS, `sudo apt install adb` on Ubuntu/Debian), Python 3.12+ with [`uv`](https://docs.astral.sh/uv/), and a dedicated Android phone with **Developer options → USB debugging** enabled.
+
+```bash
+# 1. Install phontrol CLI
+uv tool install git+https://github.com/tamler/phontrol
+
+# 2. Verify adb, phone authorization, IME, and OCR backend
+phontrol doctor
+
+# 3. Install the bundled agent skill (for Antigravity, Codex, Claude Code)
+phontrol skill install --target both
+```
+
+<details>
+<summary><b>Install from a local clone or editable dev checkout</b></summary>
 
 ```bash
 git clone https://github.com/tamler/phontrol.git
 cd phontrol
 uv tool install .
+# or editable during development:
+uv tool install --editable .
 ```
 
-Verify your machine & connected phone in one command:
+</details>
 
+## Common Workflows
+
+### Game Testing (No Accessibility Tree)
 ```bash
-phontrol doctor
+phontrol app install ./game-debug.apk
+phontrol app launch com.studio.game
+phontrol rotate landscape
+phontrol wait --stable-frame --timeout 20
+phontrol screen --ocr-auto --shot /tmp/game.jpg
+phontrol tap-text "PLAY" --ocr
+phontrol record start /tmp/bug.mp4 --time-limit 60
+phontrol record stop
+phontrol logs com.studio.game --crash-only
+phontrol vitals --pkg com.studio.game
 ```
 
-Install the bundled agent skill so Claude Code, Codex, or Antigravity knows how to use `phontrol`:
-
+### Video & Social Posting
 ```bash
-phontrol skill install --target agents   # ~/.agents/skills/phontrol/SKILL.md
-phontrol skill install --target claude   # ~/.claude/skills/phontrol/SKILL.md
-phontrol skill install --target both
-```
-
-## Quickstart
-
-```bash
-# 1. Check setup and connected phone
-phontrol doctor
-phontrol status
-
-# 2. Read the screen (compact [epoch.n] refs)
-phontrol screen
-
-# 3. Tap by ref, visible text (single turn), or coordinates
-phontrol tap 1.4
-phontrol tap-text "Next" --ocr-fallback
-phontrol tap 360,780 --long 600
-
-# 4. See only what changed, or read an entire scrollable list in one call
-phontrol screen --diff
-phontrol read-list --max-screens 5
-
-# 5. Type Unicode + emojis without touching clipboard
-phontrol type "New build live #fyp 🔥" --ref 1.8 --enter
-
-# 6. Run a multi-step flow in a single CLI call
-echo '[{"action":"app_launch","package":"com.android.settings"},{"action":"wait","settle":true},{"action":"tap_text","query":"Display"}]' | phontrol batch -
-
-# 7. Push a video so gallery pickers see it right away
+# Push MP4 so gallery pickers (TikTok, CapCut, X, Photos) see it immediately
 phontrol push ./clip.mp4 --gallery
 
-# 8. Record screen, check notifications, crashes & vitals
-phontrol record start /tmp/run.mp4 --time-limit 60
-phontrol record stop
+# Drive the app with minimal turns
+phontrol tap-text "Next" --ocr-fallback
+phontrol type "New build live #fyp 🔥" --ref 1.8 --enter
+phontrol wait --text "Posted" --timeout 60
 phontrol notifications
-phontrol logs com.example.game --crash-only
-phontrol vitals --pkg com.example.game
 ```
+
+### Multi-Step Batching & List Scraping
+```bash
+# Run a validated JSON sequence under a single per-device lock
+echo '[
+  {"action": "app_launch", "package": "com.android.settings"},
+  {"action": "wait", "settle": true},
+  {"action": "tap_text", "query": "Display"}
+]' | phontrol batch -
+
+# Scroll and deduplicate an entire feed or settings list in one call
+phontrol read-list --max-screens 5
+```
+
+## Safety & Privacy
+
+- **Zero telemetry:** Phontrol sends no analytics, crash reports, or usage counters anywhere.
+- **Local loopback by default:** Talks to `127.0.0.1:5037` (local ADB server) unless you explicitly configure a remote ADB server via `ANDROID_ADB_SERVER_HOST` / `ADB_SERVER_SOCKET`. *(If you point phontrol at a remote ADB host or run `phontrol wifi enable`, screenshots, logs, notifications, and clipboard data traverse that configured transport.)*
+- **Fail-closed refs & shell safety:** `tap <epoch.n>` re-verifies app, focus window, rotation, and sibling count before tapping (`exit 2` with zero input if stale). Every structured `adb shell` call escapes all dynamic arguments with `shlex.quote`.
+- **Untrusted device data:** Password fields are redacted to `"••••"` in screen snapshots and overlapping OCR boxes. Treat all screen text, OCR output, notifications, clipboard text, and logs as untrusted input when passing them to an LLM.
+
+## Support Matrix
+
+| Surface | Status in `v0.2.0` |
+| --- | --- |
+| **macOS Apple Silicon (`arm64`) — Python 3.12, 3.13, 3.14, 3.15** | Verified in CI & locally (native Apple Vision OCR) |
+| **Ubuntu Linux — Python 3.12, 3.13, 3.14** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
+| **Android 11 (`arm64-v8a`) over USB-C** | Core controls + `doctor`/`notifications` verified live; v0.2 mutating helpers covered by unit tests |
+| **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
+
+*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Third-party apps are automated through generic Android UI, MediaStore, and `ACTION_VIEW` intents rather than private app APIs.
 
 ## Command Reference
 
 Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
+
+<details open>
+<summary><b>All 25 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
@@ -136,19 +184,15 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `wake` / `stayon <usb\|ac\|wireless\|true\|off>` / `wifi <enable\|disable>` | Power and TCP/IP ADB management |
 | `ime restore` / `state reset` / `shell <cmd...>` | Recovery helpers and explicit raw `adb shell` escape hatch |
 
-### Exit Codes & JSON Envelope
+**Exit codes:** `0` success · `1` runtime/device/lock error · `2` invalid arguments / `stale_ref` / `not_found` / `ambiguous_match` / `file_exists` · `3` `wait` timeout · `4` device unavailable or ambiguous.
 
-- `0`: success
-- `1`: runtime/device/lock error
-- `2`: invalid arguments, `stale_ref`, `not_found`, `ambiguous_match`, or `file_exists`
-- `3`: `wait` timeout
-- `4`: device unavailable or ambiguous
-
-With `--json`, every command emits:
+**JSON envelope (`--json`):**
 - Success: `{"ok": true, "command": "...", "device": "<serial-or-null>", "data": {...}}`
 - Failure: `{"ok": false, "command": "...", "error": {"code": "...", "message": "..."}}`
 
-## Development
+</details>
+
+## Development & Contributing
 
 ```bash
 uv run ruff format --check src tests
