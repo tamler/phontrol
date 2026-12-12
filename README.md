@@ -11,8 +11,8 @@
 </p>
 
 <p align="center">
-  <b>Give your AI agents full, unattended control over dedicated Android phones — from a single ~4 MB Rust binary.</b><br>
-  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. ~4ms startup, native ADB TCP wire protocol, live browser mirror, zero-token watchers, rolling game dashcam, parallel phone fleets, and opt-in stdio MCP.
+  <b>Give your AI agents full, unattended control over dedicated Android phones — from a single ~4.5 MB Rust binary.</b><br>
+  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. ~4ms startup, native ADB TCP wire protocol, direct calls/SMS/contacts, real mobile Chrome CDP bridge, live browser mirror, zero-token watchers, game dashcam, parallel fleets, and opt-in stdio MCP.
 </p>
 
 ---
@@ -30,6 +30,7 @@ Most phone-control tools either inject thousands of tokens of MCP tool definitio
 | **Zero-token watchers (`watch`, `pixel`, `diff-shot`)** | Local Rust loops (image / text / color triggers + visual regression diffs) | LLM polling loop | None |
 | **Game dashcam (`dashcam`)** | Rolling in-memory frame + Java/native crash ring buffer (Unity/Godot/Vulkan) | None | None |
 | **Parallel multi-phone fleet (`fleet`)** | Built-in OS-thread fan-out (`status`, `macro`, `exec`) | Single-device only | Single-device only |
+| **Direct phone & Chrome CDP (`call`, `sms`, `contacts`, `browser`, `tunnel`)** | Zero-screenshot telephony/SMS/contacts + real mobile Chrome CDP/WebSocket bridge | Screenshots only | Screenshots only |
 | **Local OCR & vision (`--ocr-auto`, `find-image`, `--annotate`)** | Apple Vision (macOS) + Tesseract + native Rust NCC | Raw XML/screenshots only | Partial |
 
 ## What an Agent Actually Sees
@@ -97,6 +98,18 @@ phontrol skill install --target both
 
 </details>
 
+## What's New in `v0.6.0` — Direct Phone Comms & Mobile Chrome CDP
+
+1. **Direct Calls, SMS, Contacts & Messaging (`call`, `sms`, `contacts`, `msg`):**
+   - `phontrol call status|dial|place --confirm|answer|end` — live telephony state (`dumpsys telephony.registry`), dialer prefill, `--confirm`-gated calling (MMI/USSD `*`/`#` blocked), and precondition-checked answer/end.
+   - `phontrol sms list [--box inbox|sent|all] [--from S]` & `phontrol contacts list|search <query>` — reads active Android user (`--user <uid>`) records directly via `content query` with **zero screen capture**.
+   - `phontrol sms draft|send --confirm` — pins default SMS role holder, verifies foreground composer + recipient + draft text + single enabled clickable Send button before tapping.
+   - `phontrol msg whatsapp <+E164> <text>` & `phontrol msg telegram <@user|+E164> <text>` — opens prefilled chats pinned directly to the messaging app.
+2. **Real Mobile Chrome CDP Bridge & Dev Tunnels (`browser`, `tunnel`):**
+   - `phontrol browser open <url>`, `tabs`, `text`, `html`, `eval "<js>"` — speaks native ADB `localabstract:chrome_devtools_remote` + pure-Rust RFC 6455 WebSocket (`Sec-WebSocket-Accept` verified) to extract rendered mobile DOM/text or run JS directly in real mobile Chrome with **zero screenshots and zero OCR**.
+   - `phontrol browser cdp --port 9222` — loopback-only (`127.0.0.1`) DevTools bridge with `Host`/`Origin` validation so **Playwright, `agent-browser`, Puppeteer, or `chrome://inspect`** can drive real mobile Chrome over USB-C.
+   - `phontrol tunnel add <dev_port> <host_port> --allow-wildcard` (`list`, `remove`, `clear`) — managed `adb reverse --no-rebind` tunnels so mobile Chrome/apps can reach local dev servers.
+
 ## What's New in `v0.5.0` (Rust Superpowers)
 
 1. **Live Browser Mirror (`phontrol mirror`):** Zero-dependency loopback MJPEG viewer (`http://127.0.0.1:8787`) with live `[ref]` SVG overlays, hover device coordinates, animated tap ripples while agents drive the phone, strict `Host`/CSRF/`frame-ancestors 'none'` protection, and opt-in `--interactive` click-to-tap authenticated by a per-run control token.
@@ -107,9 +120,31 @@ phontrol skill install --target both
 3. **Rolling Game Dashcam (`phontrol dashcam`):** Keeps the last `N` seconds of frames in a bounded in-memory ring buffer (`--buffer-secs 30`), catches Java + native (`DEBUG`/`Fatal signal`) crashes (`--stop-on-crash --pkg com.studio.game`), tracks active vs. frozen frame pacing on Unity/Godot/Vulkan games where `gfxinfo` reports 0 frames, and auto-encodes `dashcam.mp4` at true capture framerate when `ffmpeg` is present.
 4. **Native ADB TCP Wire Protocol + Tailscale Security:** Talks directly to `ADB_SERVER_SOCKET` / `127.0.0.1:5037` using raw `TcpStream` (`host:devices-l`, `shell,v2` with strict exit-packet framing & stdin close, `exec:`) — zero `adb` subprocess overhead per command, never replaying mutating commands after dispatch. `phontrol wifi enable --tailscale` selects strictly from `tailscale0` (`100.64.0.0/10`) and reports `adbd` listener exposure honestly; `phontrol doctor` audits endpoint transport security.
 5. **Parallel Phone Fleets (`phontrol fleet`):** Fan out `fleet status`, `fleet macro ./qa.json`, or `fleet exec -- shot out/{serial}.png` across multiple attached phones in parallel with hardware-identity deduplication and shared-output clobber protection.
-6. **Opt-in Stdio MCP Server (`phontrol mcp`):** Zero-token CLI remains the default, while MCP-only clients (Claude Desktop, Cursor, etc.) can point directly at `phontrol mcp` for 15 strictly validated JSON-RPC 2.0 tools in the same binary.
+6. **Opt-in Stdio MCP Server (`phontrol mcp`):** Zero-token CLI remains the default, while MCP-only clients (Claude Desktop, Cursor, etc.) can point directly at `phontrol mcp` for 20 strictly validated JSON-RPC 2.0 tools (including UI control, SMS/contacts read, and mobile Chrome CDP extraction/eval) in the same binary.
 
 ## Common Workflows
+
+### Direct Calls, SMS, Contacts & Mobile Chrome Data Gathering
+```bash
+# Read SMS inbox, search contacts, and check call state with zero screenshots
+phontrol call status
+phontrol sms list --box inbox --limit 10
+phontrol contacts search "Alex"
+
+# Safe prefilled drafts (use --confirm only when explicitly placing a live call or tapping Send)
+phontrol call dial +15551234567
+phontrol sms draft +15551234567 "Build passed!"
+phontrol msg whatsapp +15551234567 "Check the latest demo"
+
+# Open a URL in real mobile Chrome and extract page text/DOM directly via CDP (no OCR)
+phontrol browser open https://example.com
+phontrol browser tabs
+phontrol browser text --max-chars 10000
+phontrol browser eval "document.querySelectorAll('a').length"
+
+# Or attach Playwright / agent-browser / DevTools straight to mobile Chrome on 127.0.0.1:9222
+phontrol browser cdp --port 9222
+```
 
 ### Live Mirror + Game Testing & Dashcam QA
 ```bash
@@ -164,18 +199,17 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 ## Safety & Privacy
 
 - **Zero telemetry:** Phontrol sends no analytics, crash reports, or usage counters anywhere.
-- **Loopback by default:** Both ADB (`127.0.0.1:5037`) and `phontrol mirror` (`127.0.0.1:8787`) bind to loopback by default. `mirror` enforces strict `Host` validation (blocking DNS rebinding), `frame-ancestors 'none'`, read-only default, per-run random control token + exact `Origin`/`Content-Type` validation when `--interactive` is enabled, and refuses non-loopback `--bind` without an explicit `--allow-remote` opt-in.
-- **Honest wireless/Tailscale transport security:** `phontrol wifi enable --tailscale` strictly reads the device's `tailscale0` (`100.64.0.0/10`) interface rather than arbitrary cellular CGNAT interfaces, and warns that Android `adbd` still binds `0.0.0.0:<port>` until `phontrol wifi disable` returns the phone to USB mode.
-- **No post-dispatch command replay:** Native ADB TCP `shell,v2` and `exec:` never silently retry a mutating command after remote execution begins, and never coerce a dropped connection to exit code `0`.
-- **Fail-closed refs & untrusted device data:** `tap <epoch.n>` re-verifies app, focus window, rotation, and sibling count before tapping (`exit 2` if stale). Password fields are redacted to `"••••"`. Treat all screen text, OCR output, notifications, clipboard text, and logs as untrusted input when passing them to an LLM.
+- **Loopback by default:** ADB (`127.0.0.1:5037`), `phontrol mirror` (`127.0.0.1:8787`), and `phontrol browser cdp` (`127.0.0.1:9222`) bind to loopback by default and validate `Host`/`Origin` headers to block DNS rebinding and cross-origin requests. `mirror` additionally enforces `frame-ancestors 'none'`, read-only default, per-run control token when `--interactive`, and refuses non-loopback `--bind` without `--allow-remote`.
+- **Explicit safety confirmations for outbound actions & reverse tunnels:** `call place` and `sms send` require `--confirm` (and block `*`/`#` MMI/USSD codes; `sms send` verifies the SMS role holder package, recipient, draft text, and a single clickable Send button). `tunnel add` uses `--no-rebind` by default and requires `--allow-wildcard` to acknowledge that device-side `adbd` may bind `0.0.0.0:<device_port>` across phone interfaces.
+- **Terminal control-char sanitization & untrusted device data:** Plain CLI output strips ANSI/C0/C1 terminal control sequences from device-controlled SMS bodies, contact names, Chrome tab titles, and page content (preserving raw strings in `--json`). Password fields are redacted to `"••••"`. Treat all screen text, OCR output, SMS, contacts, web pages, notifications, clipboard text, and logs as untrusted input when passing them to an LLM.
 
 ## Support Matrix
 
-| Surface | Status in `v0.5.0` (Rust) |
+| Surface | Status in `v0.6.0` (Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `screen`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating & security flows covered by 15 Rust test suites |
+| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `screen`, `call status`, `sms list`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating, CDP WebSocket & security flows covered by 17 Rust test suites |
 | **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
 
 *Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
@@ -185,7 +219,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
-<summary><b>All 42 Commands & Exit Codes</b></summary>
+<summary><b>All 48 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
@@ -204,7 +238,13 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `watch [--on-image P] [--on-text S] [--on-color X,Y=#HEX] [--then none\|tap\|hold:MS\|key:K\|popup-dismiss]` | Zero-token reactive local watcher with monotonic deadline & per-action locking |
 | `dashcam <out_dir> [--pkg P] [--buffer-secs 30] [--duration 60] [--fps 2] [--stop-on-crash]` | Rolling in-memory frame + Java/native crash ring buffer (+ optional `ffmpeg` MP4) |
 | `fleet <status\|macro\|exec> [--serials s1,s2]` | Parallel multi-phone status, macro replay, and command fan-out (`{serial}` output templates) |
-| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (15 strictly validated tools) |
+| `call <status\|dial\|place --confirm\|answer\|end>` | Direct telephony state, dialer prefill, confirmed calling (MMI-safe), and answer/end |
+| `sms <list\|draft\|send --confirm>` | Direct active-user SMS read (`content://sms/*`), composer draft, and verified Send |
+| `contacts <list\|search QUERY>` | Direct active-user contact listing & search (`content://com.android.contacts/data/phones`) |
+| `msg <whatsapp\|telegram> <target> [text]` | Open prefilled WhatsApp (E.164) or Telegram (`tg://resolve`) chats pinned to the app |
+| `browser <open\|tabs\|text\|html\|eval\|cdp>` | Direct real mobile Chrome control & DOM/JS extraction over ADB CDP + loopback CDP bridge |
+| `tunnel <add --allow-wildcard\|list\|remove\|clear>` | Managed `adb reverse --no-rebind` tunnels from phone ports to host dev servers |
+| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (20 strictly validated tools) |
 | `read-list [--direction down\|up] [--max-screens 5] [--max-items 200]` | Scroll a list and collect overlap-deduplicated items in one call |
 | `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps under one device lock |
 | `macro <start\|status\|stop\|run>` | Record CLI commands to JSON and replay them deterministically with zero LLM turns |

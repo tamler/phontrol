@@ -264,6 +264,24 @@ pub fn compute_device_key(hw_serial: &str, transport_serial: &str) -> (String, b
     (format!("{prefix}{}", &hex[..16]), hw_available)
 }
 
+pub fn validate_socket_name(name: &str) -> Result<()> {
+    // Reject surrounding whitespace and enforce Android's 107-byte abstract Unix socket name cap.
+    if name.is_empty()
+        || name.len() > 107
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(PhontrolError::validation(
+            "invalid_socket_name",
+            format!(
+                "Invalid abstract socket name: {name:?} (must be 1..=107 ASCII [A-Za-z0-9_.-])."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Core ADB transport abstraction so unit tests can run cleanly with a mock without touching a live device.
 pub trait AdbClient {
     fn endpoint(&self) -> &AdbEndpoint;
@@ -281,6 +299,17 @@ pub trait AdbClient {
         device_port: u16,
         timeout_sec: f64,
     ) -> Result<TcpStream>;
+    fn connect_device_localabstract(
+        &self,
+        _serial: &str,
+        _socket_name: &str,
+        _timeout_sec: f64,
+    ) -> Result<TcpStream> {
+        Err(PhontrolError::device(
+            "localabstract_unsupported",
+            "This ADB client does not support localabstract sockets.",
+        ))
+    }
 
     fn shell_raw(
         &self,
@@ -1450,6 +1479,43 @@ impl AdbClient for RealAdb {
         adb_wire_send(
             &mut stream,
             &format!("tcp:{device_port}"),
+            deadline,
+            &timeout_msg,
+        )?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)?;
+        Ok(stream)
+    }
+
+    fn connect_device_localabstract(
+        &self,
+        serial: &str,
+        socket_name: &str,
+        timeout_sec: f64,
+    ) -> Result<TcpStream> {
+        validate_socket_name(socket_name)?;
+        if !timeout_sec.is_finite() || timeout_sec <= 0.0 {
+            return Err(PhontrolError::validation(
+                "invalid_timeout",
+                "Timeout must be a positive finite number.",
+            ));
+        }
+        let clamped = timeout_sec.clamp(0.2, 120.0);
+        let deadline = Instant::now() + Duration::from_secs_f64(clamped);
+        let timeout_msg = format!(
+            "ADB localabstract:{socket_name} connect timed out after {:.1}s.",
+            clamped
+        );
+        let mut stream = self.open_adb_socket_until(deadline, clamped)?;
+        adb_wire_send(
+            &mut stream,
+            &format!("host:transport:{serial}"),
+            deadline,
+            &timeout_msg,
+        )?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)?;
+        adb_wire_send(
+            &mut stream,
+            &format!("localabstract:{socket_name}"),
             deadline,
             &timeout_msg,
         )?;

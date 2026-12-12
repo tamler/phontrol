@@ -1,6 +1,6 @@
 ---
 name: phontrol
-description: Control a dedicated Android phone over USB or Wi-Fi/Tailscale using the `phontrol` Rust CLI for app automation, game testing, media uploads, live mirroring, watchers, and multi-phone fleets. Zero MCP overhead; use bash commands directly.
+description: Control dedicated Android phones over USB or Wi-Fi/Tailscale using the `phontrol` Rust CLI for app automation, direct calls/SMS/contacts, real mobile Chrome CDP browsing, game testing, media uploads, live mirroring, watchers, and multi-phone fleets. Zero MCP overhead; use bash commands directly.
 ---
 
 # Phontrol — Android Phone Control CLI
@@ -56,6 +56,14 @@ Use `phontrol` to operate dedicated Android phones from the shell. It has no int
 - **Multi-phone fleets & zero-token macros:**
   - Record & replay flows: `phontrol macro start ./flow.json` → actions → `phontrol macro stop` → `phontrol macro run ./flow.json`.
   - Run across multiple attached phones in parallel: `phontrol fleet status`, `phontrol fleet macro ./flow.json`, `phontrol fleet exec -- shot ./shots/{serial}.png`.
+- **Direct calls, SMS, contacts & messaging (zero screen capture):**
+  - Read directly: `phontrol call status`, `phontrol sms list --box inbox --limit 20`, `phontrol contacts search "Alex"`.
+  - Safe drafts/prefills: `phontrol call dial +15551234567`, `phontrol sms draft +15551234567 "Hi"`, `phontrol msg whatsapp +15551234567 "Hi"`, `phontrol msg telegram @user "Hi"`.
+  - Confirmed live outbound actions (only when explicitly requested): `phontrol call place +15551234567 --confirm`, `phontrol sms send +15551234567 "Hi" --confirm`.
+- **Real mobile Chrome CDP & dev tunnels (zero screenshots/OCR):**
+  - `phontrol browser open https://example.com`, `phontrol browser tabs`, `phontrol browser text --max-chars 10000`, `phontrol browser html`, `phontrol browser eval "document.title"`.
+  - Bridge mobile Chrome to Playwright / `agent-browser` on loopback: `phontrol browser cdp --port 9222`.
+  - Expose a local dev server to phone apps/Chrome: `phontrol tunnel add 3000 3000 --allow-wildcard` (clean up with `phontrol tunnel clear`).
 - **Wireless/Tailscale & general controls:**
   - `phontrol wifi enable --tailscale` selects the phone's `tailscale0` (`100.64.0.0/10`) IP (return to USB with `phontrol wifi disable`).
   - `phontrol rotate <portrait|landscape|auto>`, `phontrol theme <light|dark|auto>`, `phontrol clipboard get|set`, `phontrol open <url|deeplink>`.

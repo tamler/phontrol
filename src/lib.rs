@@ -1,6 +1,8 @@
 pub mod adb;
 pub mod batch;
+pub mod browser;
 pub mod cli;
+pub mod comms;
 pub mod conditions;
 pub mod dashcam;
 pub mod diagnostics;

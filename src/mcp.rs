@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::adb::{AdbClient, RealAdb};
+use crate::browser::{DEFAULT_CHROME_SOCKET, browser_eval, browser_extract, browser_open};
+use crate::comms::{contacts_list, sms_list};
 use crate::doctor::run_doctor;
 use crate::driver::PhoneDriver;
 use crate::errors::{PhontrolError, Result};
@@ -224,6 +226,69 @@ pub fn mcp_tools_schema() -> Value {
                     "max_digits": { "type": "integer", "default": 8, "minimum": 4, "maximum": 10 }
                 }
             }
+        },
+        {
+            "name": "phontrol_sms_list",
+            "description": "Read SMS inbox/sent messages directly via Android content provider (zero screen capture).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "box": { "type": "string", "enum": ["inbox", "sent", "all"], "default": "inbox" },
+                    "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 200 },
+                    "from": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_contacts",
+            "description": "List or search phone contacts directly via Android content provider (zero screen capture).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 500 }
+                }
+            }
+        },
+        {
+            "name": "phontrol_browser_open",
+            "description": "Open an http/https URL in real mobile Chrome on the phone.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "url": { "type": "string" },
+                    "pkg": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_browser_text",
+            "description": "Extract rendered page title, URL, and text from open mobile Chrome via CDP (zero screenshots/OCR).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "tab": { "type": "string" },
+                    "max_chars": { "type": "integer", "default": 20000, "minimum": 100, "maximum": 500000 }
+                }
+            }
+        },
+        {
+            "name": "phontrol_browser_eval",
+            "description": "Evaluate JavaScript in an open mobile Chrome tab via Chrome DevTools Protocol.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["expression"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "expression": { "type": "string" },
+                    "tab": { "type": "string" }
+                }
+            }
         }
     ])
 }
@@ -244,6 +309,11 @@ const KNOWN_TOOLS: &[&str] = &[
     "phontrol_pixel",
     "phontrol_popup_dismiss",
     "phontrol_otp",
+    "phontrol_sms_list",
+    "phontrol_contacts",
+    "phontrol_browser_open",
+    "phontrol_browser_text",
+    "phontrol_browser_eval",
 ];
 
 enum McpCallOutcome {
@@ -504,6 +574,37 @@ fn dispatch_mcp_tool(
                 json!({ "from": from, "pkg": pkg, "timeout": timeout, "min_digits": min_d, "max_digits": max_d }),
             )
         })(),
+        "phontrol_sms_list" => (|| -> std::result::Result<_, String> {
+            let box_name = opt_str(obj, "box")?.unwrap_or("inbox").to_string();
+            if !matches!(box_name.as_str(), "inbox" | "sent" | "all") {
+                return Err(format!(
+                    "Invalid box {box_name:?}; expected inbox, sent, or all."
+                ));
+            }
+            let limit = opt_usize_range(obj, "limit", 1, 200)?.unwrap_or(20);
+            let from = opt_str(obj, "from")?.map(ToString::to_string);
+            Ok(json!({ "box": box_name, "limit": limit, "from": from }))
+        })(),
+        "phontrol_contacts" => (|| -> std::result::Result<_, String> {
+            let query = opt_str(obj, "query")?.map(ToString::to_string);
+            let limit = opt_usize_range(obj, "limit", 1, 500)?.unwrap_or(50);
+            Ok(json!({ "query": query, "limit": limit }))
+        })(),
+        "phontrol_browser_open" => (|| -> std::result::Result<_, String> {
+            let url = req_str(obj, "url")?.to_string();
+            let pkg = opt_str(obj, "pkg")?.map(ToString::to_string);
+            Ok(json!({ "url": url, "pkg": pkg }))
+        })(),
+        "phontrol_browser_text" => (|| -> std::result::Result<_, String> {
+            let tab = opt_str(obj, "tab")?.map(ToString::to_string);
+            let max_chars = opt_usize_range(obj, "max_chars", 100, 500_000)?.unwrap_or(20_000);
+            Ok(json!({ "tab": tab, "max_chars": max_chars }))
+        })(),
+        "phontrol_browser_eval" => (|| -> std::result::Result<_, String> {
+            let expr = req_str(obj, "expression")?.to_string();
+            let tab = opt_str(obj, "tab")?.map(ToString::to_string);
+            Ok(json!({ "expression": expr, "tab": tab }))
+        })(),
         _ => unreachable!(),
     };
 
@@ -527,8 +628,16 @@ fn dispatch_mcp_tool(
     };
     let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
 
-    // Only lock for mutating or state-writing operations (not pure read-only pixel/otp/wait).
-    let needs_lock = !matches!(name, "phontrol_pixel" | "phontrol_otp" | "phontrol_wait");
+    // Only lock for mutating or arbitrary-JS operations (keep fixed read-only queries lock-free).
+    let needs_lock = !matches!(
+        name,
+        "phontrol_pixel"
+            | "phontrol_otp"
+            | "phontrol_wait"
+            | "phontrol_sms_list"
+            | "phontrol_contacts"
+            | "phontrol_browser_text"
+    );
     let _lock = if needs_lock {
         match store.lock(lock_timeout) {
             Ok(g) => Some(g),
@@ -674,6 +783,42 @@ fn dispatch_mcp_tool(
             false,
             v["min_digits"].as_u64().unwrap() as usize,
             v["max_digits"].as_u64().unwrap() as usize,
+        ),
+        "phontrol_sms_list" => sms_list(
+            &adb,
+            &dev.serial,
+            v["box"].as_str().unwrap(),
+            v["limit"].as_u64().unwrap() as usize,
+            v["from"].as_str(),
+        ),
+        "phontrol_contacts" => contacts_list(
+            &adb,
+            &dev.serial,
+            v["query"].as_str(),
+            v["limit"].as_u64().unwrap() as usize,
+        ),
+        "phontrol_browser_open" => browser_open(
+            &adb,
+            &dev.serial,
+            v["url"].as_str().unwrap(),
+            v["pkg"].as_str(),
+        ),
+        "phontrol_browser_text" => browser_extract(
+            &adb,
+            &dev.serial,
+            "text",
+            v["tab"].as_str(),
+            DEFAULT_CHROME_SOCKET,
+            v["max_chars"].as_u64().unwrap() as usize,
+            15.0,
+        ),
+        "phontrol_browser_eval" => browser_eval(
+            &adb,
+            &dev.serial,
+            v["expression"].as_str().unwrap(),
+            v["tab"].as_str(),
+            DEFAULT_CHROME_SOCKET,
+            15.0,
         ),
         _ => unreachable!(),
     };

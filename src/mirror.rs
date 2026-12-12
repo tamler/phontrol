@@ -1096,6 +1096,7 @@ pub fn run_mirror_on_listener<A: AdbClient + Clone + Send + Sync + 'static>(
 
         match listener.accept() {
             Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
                 let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CONNS {
                     active_conns.fetch_sub(1, Ordering::AcqRel);

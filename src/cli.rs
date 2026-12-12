@@ -6,6 +6,14 @@ use serde_json::{Value, json};
 
 use crate::adb::{AdbClient, RealAdb, ResolvedDevice};
 use crate::batch::{execute_batch, parse_batch_document};
+use crate::browser::{
+    DEFAULT_CHROME_SOCKET, browser_eval, browser_extract, browser_list_tabs, browser_open,
+    run_browser_cdp_bridge, tunnel_add, tunnel_clear, tunnel_list, tunnel_remove,
+};
+use crate::comms::{
+    call_answer, call_dial, call_end, call_place, call_status, contacts_list, msg_open_app,
+    sms_draft, sms_list, sms_send,
+};
 use crate::conditions::{battery_reset, battery_set, battery_status, net_set, net_status};
 use crate::dashcam::{DashcamConfig, run_dashcam};
 use crate::diagnostics::{fetch_package_logs, fetch_vitals};
@@ -514,6 +522,36 @@ pub enum Commands {
         #[command(subcommand)]
         sub: FleetCmd,
     },
+    /// Place/dial/answer/end phone calls and inspect telephony state without screen capture.
+    Call {
+        #[command(subcommand)]
+        sub: CallCmd,
+    },
+    /// Read SMS inbox/sent directly (no screen capture), draft messages, or send with --confirm.
+    Sms {
+        #[command(subcommand)]
+        sub: SmsCmd,
+    },
+    /// List or search phone contacts directly via Android content provider (no screen capture).
+    Contacts {
+        #[command(subcommand)]
+        sub: ContactsCmd,
+    },
+    /// Open prefilled WhatsApp or Telegram chats via deep links.
+    Msg {
+        #[command(subcommand)]
+        sub: MsgCmd,
+    },
+    /// Control real mobile Chrome via DevTools Protocol (CDP): open URLs, list tabs, extract DOM/text, eval JS, or expose a local CDP bridge.
+    Browser {
+        #[command(subcommand)]
+        sub: BrowserCmd,
+    },
+    /// Manage ADB reverse port-forwards so apps/Chrome on the phone can reach local dev servers on your computer.
+    Tunnel {
+        #[command(subcommand)]
+        sub: TunnelCmd,
+    },
     /// Opt-in stdio JSON-RPC 2.0 MCP server for MCP-only clients (Claude Desktop, Cursor, etc.).
     Mcp,
     /// Run an unrestricted raw command via `adb shell` (explicit escape hatch).
@@ -689,6 +727,154 @@ pub enum RecordCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum CallCmd {
+    /// Inspect current call state (idle/ringing/offhook) and cellular registration.
+    Status,
+    /// Open the dialer prefilled with a phone number (does not place the call).
+    Dial { number: String },
+    /// Immediately place a phone call (requires explicit --confirm safety flag).
+    Place {
+        number: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Answer an incoming ringing call.
+    Answer,
+    /// Hang up / end the active call.
+    End,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SmsCmd {
+    /// Read SMS messages directly from Android's SMS provider (zero screen capture).
+    List {
+        #[arg(long = "box", default_value = "inbox", value_parser = ["inbox", "sent", "all"])]
+        box_name: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long = "from")]
+        from_filter: Option<String>,
+    },
+    /// Open the SMS composer prefilled with recipient and body (does not send).
+    Draft { number: String, body: String },
+    /// Open the SMS composer and tap Send (requires explicit --confirm safety flag).
+    Send {
+        number: String,
+        body: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ContactsCmd {
+    /// List phone contacts directly (zero screen capture).
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Search phone contacts by name or number.
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MsgCmd {
+    /// Open a prefilled WhatsApp chat (`https://wa.me/...`).
+    Whatsapp {
+        number: String,
+        #[arg(default_value = "")]
+        text: String,
+    },
+    /// Open a prefilled Telegram chat (`https://t.me/...`).
+    Telegram {
+        target: String,
+        #[arg(default_value = "")]
+        text: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BrowserCmd {
+    /// Open an http/https URL in mobile Chrome (or custom browser package).
+    Open {
+        url: String,
+        #[arg(long)]
+        pkg: Option<String>,
+    },
+    /// List open mobile Chrome tabs directly over ADB Chrome DevTools Protocol.
+    Tabs {
+        #[arg(long, default_value = DEFAULT_CHROME_SOCKET)]
+        socket: String,
+    },
+    /// Evaluate a JavaScript expression in an open mobile Chrome tab via CDP.
+    Eval {
+        expression: String,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long, default_value = DEFAULT_CHROME_SOCKET)]
+        socket: String,
+        #[arg(long, default_value_t = 15.0)]
+        timeout: f64,
+    },
+    /// Extract rendered page title, URL, and text from mobile Chrome (zero screenshots/OCR).
+    Text {
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long, default_value = DEFAULT_CHROME_SOCKET)]
+        socket: String,
+        #[arg(long, default_value_t = 20_000)]
+        max_chars: usize,
+        #[arg(long, default_value_t = 15.0)]
+        timeout: f64,
+    },
+    /// Extract outer HTML from mobile Chrome via CDP.
+    Html {
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long, default_value = DEFAULT_CHROME_SOCKET)]
+        socket: String,
+        #[arg(long, default_value_t = 100_000)]
+        max_chars: usize,
+        #[arg(long, default_value_t = 15.0)]
+        timeout: f64,
+    },
+    /// Expose mobile Chrome's DevTools socket on 127.0.0.1:<port> for Playwright / agent-browser / DevTools.
+    Cdp {
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+        #[arg(long, default_value = DEFAULT_CHROME_SOCKET)]
+        socket: String,
+        #[arg(long)]
+        duration: Option<f64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TunnelCmd {
+    /// Forward device tcp:<device_port> to ADB host tcp:<host_port> (adb reverse).
+    Add {
+        device_port: u16,
+        host_port: u16,
+        /// Replace an existing mapping on <device_port> (default fails if port is occupied).
+        #[arg(long)]
+        rebind: bool,
+        /// Acknowledge that Android `adb reverse tcp:<port>` may bind 0.0.0.0:<port> across phone interfaces.
+        #[arg(long)]
+        allow_wildcard: bool,
+    },
+    /// List active reverse tunnels on the device.
+    List,
+    /// Remove a reverse tunnel for a device port.
+    Remove { device_port: u16 },
+    /// Clear all reverse tunnels on the device.
+    Clear,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum FleetCmd {
     /// Query display and battery status across all (or selected) devices in parallel.
     Status {
@@ -732,6 +918,27 @@ pub enum ImeCmd {
 #[derive(Subcommand, Debug)]
 pub enum StateCmd {
     Reset,
+}
+
+fn sanitize_terminal_text(raw: &str, preserve_newlines: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        if ch == '\n' {
+            if preserve_newlines {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+        } else if ch == '\t' {
+            out.push(' ');
+        } else if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn emit_ok(as_json: bool, command: &str, data: Value, text: &str, device: Option<&str>) {
@@ -884,6 +1091,40 @@ fn command_label(cmd: &Commands) -> &'static str {
             FleetCmd::Status { .. } => "fleet.status",
             FleetCmd::Macro { .. } => "fleet.macro",
             FleetCmd::Exec { .. } => "fleet.exec",
+        },
+        Commands::Call { sub } => match sub {
+            CallCmd::Status => "call.status",
+            CallCmd::Dial { .. } => "call.dial",
+            CallCmd::Place { .. } => "call.place",
+            CallCmd::Answer => "call.answer",
+            CallCmd::End => "call.end",
+        },
+        Commands::Sms { sub } => match sub {
+            SmsCmd::List { .. } => "sms.list",
+            SmsCmd::Draft { .. } => "sms.draft",
+            SmsCmd::Send { .. } => "sms.send",
+        },
+        Commands::Contacts { sub } => match sub {
+            ContactsCmd::List { .. } => "contacts.list",
+            ContactsCmd::Search { .. } => "contacts.search",
+        },
+        Commands::Msg { sub } => match sub {
+            MsgCmd::Whatsapp { .. } => "msg.whatsapp",
+            MsgCmd::Telegram { .. } => "msg.telegram",
+        },
+        Commands::Browser { sub } => match sub {
+            BrowserCmd::Open { .. } => "browser.open",
+            BrowserCmd::Tabs { .. } => "browser.tabs",
+            BrowserCmd::Eval { .. } => "browser.eval",
+            BrowserCmd::Text { .. } => "browser.text",
+            BrowserCmd::Html { .. } => "browser.html",
+            BrowserCmd::Cdp { .. } => "browser.cdp",
+        },
+        Commands::Tunnel { sub } => match sub {
+            TunnelCmd::Add { .. } => "tunnel.add",
+            TunnelCmd::List => "tunnel.list",
+            TunnelCmd::Remove { .. } => "tunnel.remove",
+            TunnelCmd::Clear => "tunnel.clear",
         },
         Commands::Mcp => "mcp",
         Commands::Shell { .. } => "shell",
@@ -2819,6 +3060,412 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 }
             }
         }
+        Commands::Call { sub } => match sub {
+            CallCmd::Status => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = call_status(&adb, &dev.serial, 10.0)?;
+                let msg = format!(
+                    "call={} voice={} data={} operator={}",
+                    res["call_state"].as_str().unwrap_or(""),
+                    res["voice_reg_state"].as_str().unwrap_or(""),
+                    res["data_reg_state"].as_str().unwrap_or(""),
+                    res["operator"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "call.status", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            CallCmd::Dial { number } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = call_dial(&adb, &dev.serial, number)?;
+                let msg = format!("dialer opened: {}", res["number"].as_str().unwrap_or(""));
+                emit_ok(as_json, "call.dial", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            CallCmd::Place { number, confirm } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = call_place(&adb, &dev.serial, number, *confirm)?;
+                let msg = format!("calling {}", res["number"].as_str().unwrap_or(""));
+                emit_ok(as_json, "call.place", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            CallCmd::Answer => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = call_answer(&adb, &dev.serial)?;
+                let msg = format!(
+                    "answer key sent (after_state={})",
+                    res["after_state"].as_str().unwrap_or("unknown")
+                );
+                emit_ok(as_json, "call.answer", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            CallCmd::End => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = call_end(&adb, &dev.serial)?;
+                let msg = format!(
+                    "end key sent (after_state={})",
+                    res["after_state"].as_str().unwrap_or("unknown")
+                );
+                emit_ok(as_json, "call.end", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Sms { sub } => match sub {
+            SmsCmd::List {
+                box_name,
+                limit,
+                from_filter,
+            } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = sms_list(&adb, &dev.serial, box_name, *limit, from_filter.as_deref())?;
+                let lines: Vec<String> = res["messages"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|m| {
+                                format!(
+                                    "[{}] {} ({}): {}",
+                                    m["id"],
+                                    sanitize_terminal_text(
+                                        m["address"].as_str().unwrap_or(""),
+                                        false
+                                    ),
+                                    m["type"].as_str().unwrap_or(""),
+                                    sanitize_terminal_text(m["body"].as_str().unwrap_or(""), false)
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = if lines.is_empty() {
+                    format!("(no SMS messages in {box_name})")
+                } else {
+                    lines.join("\n")
+                };
+                emit_ok(as_json, "sms.list", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            SmsCmd::Draft { number, body } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = sms_draft(&adb, &dev.serial, number, body)?;
+                let msg = format!(
+                    "sms draft opened for {} ({} chars)",
+                    res["number"].as_str().unwrap_or(""),
+                    res["body_len"]
+                );
+                emit_ok(as_json, "sms.draft", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            SmsCmd::Send {
+                number,
+                body,
+                confirm,
+            } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = sms_send(&drv, number, body, *confirm)?;
+                let msg = format!(
+                    "sms send control tapped for {} ({} chars; verify in `phontrol sms list --box sent`)",
+                    res["number"].as_str().unwrap_or(""),
+                    res["body_len"]
+                );
+                emit_ok(as_json, "sms.send", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Contacts { sub } => match sub {
+            ContactsCmd::List { limit } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = contacts_list(&adb, &dev.serial, None, *limit)?;
+                let lines: Vec<String> = res["contacts"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|c| {
+                                format!(
+                                    "{}\t{}",
+                                    sanitize_terminal_text(c["name"].as_str().unwrap_or(""), false),
+                                    sanitize_terminal_text(
+                                        c["phone"].as_str().unwrap_or(""),
+                                        false
+                                    )
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = if lines.is_empty() {
+                    "(no contacts found)".to_string()
+                } else {
+                    lines.join("\n")
+                };
+                emit_ok(as_json, "contacts.list", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            ContactsCmd::Search { query, limit } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = contacts_list(&adb, &dev.serial, Some(query), *limit)?;
+                let lines: Vec<String> = res["contacts"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|c| {
+                                format!(
+                                    "{}\t{}",
+                                    sanitize_terminal_text(c["name"].as_str().unwrap_or(""), false),
+                                    sanitize_terminal_text(
+                                        c["phone"].as_str().unwrap_or(""),
+                                        false
+                                    )
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = if lines.is_empty() {
+                    format!("(no contacts matching {query:?})")
+                } else {
+                    lines.join("\n")
+                };
+                emit_ok(as_json, "contacts.search", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Msg { sub } => match sub {
+            MsgCmd::Whatsapp { number, text } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = msg_open_app(&adb, &dev.serial, "whatsapp", number, text)?;
+                let msg = format!(
+                    "opened whatsapp chat for {} ({} chars)",
+                    res["target"].as_str().unwrap_or(""),
+                    res["text_len"]
+                );
+                emit_ok(as_json, "msg.whatsapp", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            MsgCmd::Telegram { target, text } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = msg_open_app(&adb, &dev.serial, "telegram", target, text)?;
+                let msg = format!(
+                    "opened telegram chat for {} ({} chars)",
+                    res["target"].as_str().unwrap_or(""),
+                    res["text_len"]
+                );
+                emit_ok(as_json, "msg.telegram", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Browser { sub } => match sub {
+            BrowserCmd::Open { url, pkg } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = browser_open(&adb, &dev.serial, url, pkg.as_deref())?;
+                let msg = format!(
+                    "opened {} in {}",
+                    res["url"].as_str().unwrap_or(""),
+                    res["package"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "browser.open", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            BrowserCmd::Tabs { socket } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = browser_list_tabs(&adb, &dev.serial, socket, 10.0)?;
+                let lines: Vec<String> = res["tabs"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|t| {
+                                format!(
+                                    "{}\t{}\t{}",
+                                    sanitize_terminal_text(t["id"].as_str().unwrap_or(""), false),
+                                    sanitize_terminal_text(
+                                        t["title"].as_str().unwrap_or(""),
+                                        false
+                                    ),
+                                    sanitize_terminal_text(t["url"].as_str().unwrap_or(""), false)
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = if lines.is_empty() {
+                    "(no open Chrome tabs)".to_string()
+                } else {
+                    lines.join("\n")
+                };
+                emit_ok(as_json, "browser.tabs", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            BrowserCmd::Eval {
+                expression,
+                tab,
+                socket,
+                timeout,
+            } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = browser_eval(
+                    &adb,
+                    &dev.serial,
+                    expression,
+                    tab.as_deref(),
+                    socket,
+                    *timeout,
+                )?;
+                let text = match &res["value"] {
+                    Value::String(s) => sanitize_terminal_text(s, true),
+                    other => sanitize_terminal_text(
+                        &serde_json::to_string_pretty(other).unwrap_or_default(),
+                        true,
+                    ),
+                };
+                emit_ok(as_json, "browser.eval", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            BrowserCmd::Text {
+                tab,
+                socket,
+                max_chars,
+                timeout,
+            } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = browser_extract(
+                    &adb,
+                    &dev.serial,
+                    "text",
+                    tab.as_deref(),
+                    socket,
+                    *max_chars,
+                    *timeout,
+                )?;
+                let text = format!(
+                    "{} ({})\n\n{}",
+                    sanitize_terminal_text(res["title"].as_str().unwrap_or(""), false),
+                    sanitize_terminal_text(res["url"].as_str().unwrap_or(""), false),
+                    sanitize_terminal_text(res["content"].as_str().unwrap_or(""), true)
+                );
+                emit_ok(as_json, "browser.text", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            BrowserCmd::Html {
+                tab,
+                socket,
+                max_chars,
+                timeout,
+            } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = browser_extract(
+                    &adb,
+                    &dev.serial,
+                    "html",
+                    tab.as_deref(),
+                    socket,
+                    *max_chars,
+                    *timeout,
+                )?;
+                let text = sanitize_terminal_text(res["content"].as_str().unwrap_or(""), true);
+                emit_ok(as_json, "browser.html", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            BrowserCmd::Cdp {
+                port,
+                socket,
+                duration,
+            } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = run_browser_cdp_bridge(
+                    adb,
+                    dev.serial.clone(),
+                    *port,
+                    socket.clone(),
+                    *duration,
+                )?;
+                let msg = format!(
+                    "cdp bridge stopped ({} connections in {}s)",
+                    res["connections_handled"], res["elapsed_sec"]
+                );
+                emit_ok(as_json, "browser.cdp", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Tunnel { sub } => match sub {
+            TunnelCmd::Add {
+                device_port,
+                host_port,
+                rebind,
+                allow_wildcard,
+            } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = tunnel_add(
+                    &adb,
+                    &dev.serial,
+                    *device_port,
+                    *host_port,
+                    *rebind,
+                    *allow_wildcard,
+                )?;
+                let msg = format!(
+                    "tunnel active: device tcp:{device_port} -> {}:{} ({})",
+                    res["adb_server_host"].as_str().unwrap_or("127.0.0.1"),
+                    host_port,
+                    res["warning"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "tunnel.add", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            TunnelCmd::List => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = tunnel_list(&adb, &dev.serial)?;
+                let lines: Vec<String> = res["tunnels"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|t| {
+                                format!(
+                                    "{} -> {}",
+                                    t["remote"].as_str().unwrap_or(""),
+                                    t["local"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = if lines.is_empty() {
+                    "(no active reverse tunnels)".to_string()
+                } else {
+                    lines.join("\n")
+                };
+                emit_ok(as_json, "tunnel.list", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            TunnelCmd::Remove { device_port } => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = tunnel_remove(&adb, &dev.serial, *device_port)?;
+                let msg = format!("removed tunnel tcp:{device_port}");
+                emit_ok(as_json, "tunnel.remove", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            TunnelCmd::Clear => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = tunnel_clear(&adb, &dev.serial)?;
+                emit_ok(
+                    as_json,
+                    "tunnel.clear",
+                    res,
+                    "cleared all reverse tunnels",
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+        },
         Commands::Mcp => {
             run_mcp_stdio(cli.serial.as_deref(), cli.state_dir.clone(), lock_to)?;
             Ok(EXIT_OK)

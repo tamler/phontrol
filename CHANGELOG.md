@@ -2,6 +2,20 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.6.0] - 2026-12-12
+
+### Added — Direct Phone Comms & Real Mobile Chrome CDP Bridge
+- **Direct Calls, SMS, Contacts & Messaging (`src/comms.rs`):**
+  - `phontrol call status|dial|place --confirm|answer|end`: parses `dumpsys telephony.registry` safely, blocks MMI/USSD `*`/`#` codes, requires `--confirm` for `call place`, and checks call-state preconditions before sending `KEYCODE_CALL`/`KEYCODE_ENDCALL`.
+  - `phontrol sms list|draft|send --confirm` & `phontrol contacts list|search`: queries active Android user (`--user <uid>`) directly via `content query` with zero screen capture, anchored multi-line row parsing, leak-safe provider diagnostics, and role-holder + recipient + draft + clickable-Send verification on `sms send`.
+  - `phontrol msg whatsapp|telegram`: validates E.164 international numbers / Telegram handles and opens prefilled chats pinned to the target app (`com.whatsapp` / `org.telegram.messenger`).
+- **Real Mobile Chrome CDP Bridge & Dev Tunnels (`src/browser.rs`, `src/adb.rs`):**
+  - Native zero-subprocess ADB `localabstract:<socket>` transport (`validate_socket_name` enforces Android's 107-byte limit).
+  - `phontrol browser open|tabs|text|html|eval`: pure-Rust RFC 6455 WebSocket client with SHA-1 `Sec-WebSocket-Accept` verification, strict server-frame validation, monotonic end-to-end deadlines, and in-browser `--max-chars` slicing (zero screenshots or OCR).
+  - `phontrol browser cdp --port 9222`: loopback-only (`127.0.0.1`) DevTools bridge with `Host`/`Origin` DNS-rebinding defense and idle/shutdown cancellation so Playwright, `agent-browser`, or `chrome://inspect` can drive mobile Chrome over USB-C.
+  - `phontrol tunnel add|list|remove|clear`: managed `adb reverse --no-rebind` (with explicit `--allow-wildcard` acknowledgment and `--rebind` opt-in).
+- **MCP & CLI Safety:** Expanded `phontrol mcp` to 20 tools (`phontrol_sms_list`, `phontrol_contacts`, `phontrol_browser_open`, `phontrol_browser_text`, `phontrol_browser_eval`), locked arbitrary JS evaluation under the device lock, and sanitized ANSI/C0/C1 terminal control sequences in plain CLI output.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added — Six Rust-Powered Superpowers & Security Hardening

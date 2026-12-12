@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::adb::{AdbClient, RealAdb};
 use crate::batch::{execute_batch, parse_batch_document};
-use crate::cli::{Cli, Commands, MacroCmd, RecordCmd, SessionCmd};
+use crate::cli::{BrowserCmd, Cli, Commands, MacroCmd, RecordCmd, SessionCmd};
 use crate::conditions::battery_status;
 use crate::driver::PhoneDriver;
 use crate::errors::{PhontrolError, Result};
@@ -378,10 +378,14 @@ fn validate_fleet_exec_args(sub_args: &[String], multi_device: bool) -> Result<(
                 "Cannot nest `fleet` inside `fleet exec`.",
             ));
         }
-        Commands::Mcp | Commands::Mirror { .. } => {
+        Commands::Mcp
+        | Commands::Mirror { .. }
+        | Commands::Browser {
+            sub: BrowserCmd::Cdp { .. },
+        } => {
             return Err(PhontrolError::validation(
                 "unsupported_fleet_command",
-                "Cannot run long-lived interactive server (`mirror`/`mcp`) inside `fleet exec`.",
+                "Cannot run long-lived interactive server (`mirror`/`mcp`/`browser cdp`) inside `fleet exec`.",
             ));
         }
         _ => {}
