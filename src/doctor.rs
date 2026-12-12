@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 
-use crate::adb::{AdbClient, RealAdb, find_adb_binary, resolve_adb_endpoint};
+use crate::adb::{
+    AdbClient, RealAdb, classify_host_security, find_adb_binary, resolve_adb_endpoint,
+};
 use crate::ocr::probe_ocr_backend;
 use crate::u2::{U2_IME_ID, u2_ping};
 
@@ -34,7 +36,25 @@ pub fn run_doctor(serial_flag: Option<&str>) -> Value {
 
     let endpoint = match resolve_adb_endpoint() {
         Ok(ep) => {
-            add("adb_endpoint", "pass", format!("{}:{}", ep.host, ep.port));
+            let sec = classify_host_security(&ep.host);
+            let (status, detail) = match sec {
+                "loopback" => ("pass", format!("{}:{} (loopback)", ep.host, ep.port)),
+                "cgnat_or_tailscale" => (
+                    "warn",
+                    format!(
+                        "{}:{} (100.64.0.0/10 — verify host routes this address over Tailscale WireGuard, not carrier CGNAT)",
+                        ep.host, ep.port
+                    ),
+                ),
+                _ => (
+                    "warn",
+                    format!(
+                        "{}:{} (remote_unencrypted — ADB TCP is unencrypted; prefer loopback or Tailscale)",
+                        ep.host, ep.port
+                    ),
+                ),
+            };
+            add("adb_endpoint", status, detail);
             Some(ep)
         }
         Err(e) => {
@@ -43,41 +63,74 @@ pub fn run_doctor(serial_flag: Option<&str>) -> Value {
         }
     };
 
-    let adb_client: Option<RealAdb> = match (endpoint, find_adb_binary()) {
-        (Some(ep), Ok(bin)) => {
+    let adb_client: Option<RealAdb> = match endpoint {
+        Some(ep) => {
+            let bin_opt = find_adb_binary().ok();
             let client = RealAdb {
-                adb_bin: bin.clone(),
+                adb_bin: bin_opt.clone(),
                 endpoint: ep,
             };
-            match client.run(&["version"], None, 5.0, false) {
-                Ok(out) if out.returncode == 0 => {
-                    let first = out.stdout.lines().next().unwrap_or("adb").trim();
-                    add("adb", "pass", format!("{first} ({bin})"));
+            if let Ok(ver_hex) = client.tcp_host_query("host:version", 3.0) {
+                let trimmed = ver_hex.trim();
+                if !trimmed.is_empty()
+                    && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                    && let Ok(ver_num) = u32::from_str_radix(trimmed, 16)
+                {
+                    let (status, cli_note) = match bin_opt.as_deref() {
+                        Some(b) => ("pass", format!("; cli={b}")),
+                        None => (
+                            "warn",
+                            "; native TCP active (shell/devices/screencap work without `adb`; install `adb` for push/pull/install/wifi)".to_string(),
+                        ),
+                    };
+                    add(
+                        "adb",
+                        status,
+                        format!("native TCP wire protocol v{ver_num}{cli_note}"),
+                    );
                     Some(client)
-                }
-                Ok(out) => {
+                } else {
                     add(
                         "adb",
                         "fail",
-                        format!(
-                            "adb version failed (exit {}): {}",
-                            out.returncode,
-                            out.stderr.trim()
-                        ),
+                        format!("ADB server returned malformed host:version reply {trimmed:?}"),
                     );
                     None
                 }
-                Err(e) => {
-                    add("adb", "fail", e.message);
-                    None
+            } else if let Some(ref bin) = bin_opt {
+                match client.run(&["version"], None, 5.0, false) {
+                    Ok(out) if out.returncode == 0 => {
+                        let first = out.stdout.lines().next().unwrap_or("adb").trim();
+                        add("adb", "pass", format!("{first} ({bin})"));
+                        Some(client)
+                    }
+                    Ok(out) => {
+                        add(
+                            "adb",
+                            "fail",
+                            format!(
+                                "adb version failed (exit {}): {}",
+                                out.returncode,
+                                out.stderr.trim()
+                            ),
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        add("adb", "fail", e.message);
+                        None
+                    }
                 }
+            } else {
+                add(
+                    "adb",
+                    "fail",
+                    "No running ADB TCP server and `adb` not found on PATH.".to_string(),
+                );
+                None
             }
         }
-        (_, Err(e)) => {
-            add("adb", "fail", e.message);
-            None
-        }
-        _ => None,
+        None => None,
     };
 
     if let Some(ref adb) = adb_client {

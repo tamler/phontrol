@@ -259,6 +259,42 @@ impl DeviceStateStore {
         self.state_dir
             .join(format!("{}.macro.json", self.device_key))
     }
+    pub fn events_path(&self) -> PathBuf {
+        self.state_dir
+            .join(format!("{}.events.json", self.device_key))
+    }
+
+    pub fn mirror_marker_path(&self) -> PathBuf {
+        self.state_dir
+            .join(format!("{}.mirror.active", self.device_key))
+    }
+
+    /// Non-mutating read of refs.json for read-only observers (such as `mirror`).
+    /// Never initializes, resets, or modifies state files on disk.
+    pub fn peek_refs_readonly(&self) -> Option<RefsState> {
+        let (val, _) = read_json_optional(&self.refs_path());
+        serde_json::from_value(val?).ok()
+    }
+
+    pub fn set_mirror_active(&self, active: bool) {
+        let p = self.mirror_marker_path();
+        if active {
+            let _ = atomic_write_text(&p, &format!("{:.3}\n", unix_secs_f64()));
+        } else {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    pub fn is_mirror_active(&self) -> bool {
+        let p = self.mirror_marker_path();
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return false;
+        };
+        let Ok(ts) = raw.trim().parse::<f64>() else {
+            return false;
+        };
+        (unix_secs_f64() - ts).abs() <= 120.0
+    }
 
     pub fn lock(&self, timeout_sec: f64) -> Result<LockGuard> {
         let file = OpenOptions::new()
@@ -514,5 +550,55 @@ impl DeviceStateStore {
     }
     pub fn clear_macro(&self) {
         let _ = fs::remove_file(self.macro_path());
+    }
+
+    pub fn record_ui_event(&self, kind: &str, x: i32, y: i32, label: Option<&str>) {
+        // Only record input coordinates while a local mirror session is actively running.
+        if !self.is_mirror_active() {
+            return;
+        }
+        let now = unix_secs_f64();
+        let mut events: Vec<Value> = self
+            .load_ui_events()
+            .into_iter()
+            .filter(|e| {
+                e.get("ts")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|ts| (now - ts) <= 15.0)
+            })
+            .collect();
+        events.push(serde_json::json!({
+            "ts": now,
+            "kind": kind,
+            "x": x,
+            "y": y,
+            "label": label,
+        }));
+        if events.len() > 30 {
+            events = events.split_off(events.len() - 30);
+        }
+        let path = self.events_path();
+        if atomic_write_json(&path, &serde_json::json!({ "events": events })).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
+    pub fn load_ui_events(&self) -> Vec<Value> {
+        let now = unix_secs_f64();
+        read_json_optional(&self.events_path())
+            .0
+            .and_then(|v| v.get("events").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| {
+                e.get("ts")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|ts| (now - ts) <= 15.0)
+            })
+            .collect()
     }
 }

@@ -7,15 +7,19 @@ use serde_json::{Value, json};
 use crate::adb::{AdbClient, RealAdb, ResolvedDevice};
 use crate::batch::{execute_batch, parse_batch_document};
 use crate::conditions::{battery_reset, battery_set, battery_status, net_set, net_status};
+use crate::dashcam::{DashcamConfig, run_dashcam};
 use crate::diagnostics::{fetch_package_logs, fetch_vitals};
 use crate::doctor::run_doctor;
 use crate::driver::PhoneDriver;
 use crate::errors::{EXIT_ERROR, EXIT_OK, PhontrolError, Result};
+use crate::fleet::{resolve_fleet_serials, run_fleet_exec, run_fleet_macro, run_fleet_status};
 use crate::intents::share_content;
 use crate::macro_rec::{macro_record_step, macro_run, macro_start, macro_status, macro_stop};
+use crate::mcp::run_mcp_stdio;
 use crate::media::{
     MAX_RECORD_SECONDS, push_media, record_discard, record_start, record_status, record_stop,
 };
+use crate::mirror::{MirrorConfig, run_mirror_server};
 use crate::notifications::{fetch_notifications, wait_for_otp};
 use crate::ocr::run_ocr_with_backend;
 use crate::popups::dismiss_popups;
@@ -24,6 +28,7 @@ use crate::skill::{BUNDLED_SKILL_MD, install_skill};
 use crate::state::{DeviceStateStore, resolve_state_dir};
 use crate::u2::setup_device_helper;
 use crate::vision::parse_scales;
+use crate::watch::{WatchSpec, diff_screenshots, inspect_pixel, run_watch};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -411,6 +416,106 @@ pub enum Commands {
         #[command(subcommand)]
         sub: StateCmd,
     },
+    /// Live local browser MJPEG mirror with [ref] overlays, coordinates, and live agent tap ripples.
+    Mirror {
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        #[arg(long, default_value_t = 4)]
+        fps: u32,
+        #[arg(long, default_value_t = 900)]
+        max_dim: u32,
+        #[arg(long, default_value_t = 75)]
+        quality: u8,
+        #[arg(long)]
+        grid: bool,
+        #[arg(long, default_value_t = 200)]
+        grid_step: u32,
+        #[arg(long)]
+        interactive: bool,
+        /// Explicit opt-in to bind mirror to a non-loopback address (unencrypted HTTP).
+        #[arg(long)]
+        allow_remote: bool,
+        #[arg(long)]
+        duration: Option<f64>,
+    },
+    /// Sample pixel RGB/hex at coordinates (x,y) and optionally assert an expected #RRGGBB color.
+    Pixel {
+        coord: String,
+        #[arg(long, default_value_t = 0)]
+        radius: u32,
+        #[arg(long)]
+        expect: Option<String>,
+        #[arg(long, default_value_t = 20.0)]
+        tolerance: f64,
+    },
+    /// Visual regression diff between two screenshots with optional highlighted diff PNG output.
+    #[command(name = "diff-shot")]
+    DiffShot {
+        before: PathBuf,
+        after: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        threshold: u8,
+        #[arg(long)]
+        crop: Option<String>,
+    },
+    /// Zero-token reactive watcher: monitor for image, text, or pixel color and run an instant action.
+    Watch {
+        #[arg(long)]
+        on_image: Option<PathBuf>,
+        #[arg(long)]
+        on_text: Option<String>,
+        #[arg(long)]
+        on_color: Option<String>,
+        #[arg(long)]
+        ocr: bool,
+        #[arg(long)]
+        crop: Option<String>,
+        #[arg(long, default_value = "1.0")]
+        scales: String,
+        #[arg(long, default_value_t = 0.85)]
+        threshold: f64,
+        #[arg(long, default_value_t = 20.0)]
+        tolerance: f64,
+        #[arg(long = "then", default_value = "none")]
+        then_action: String,
+        #[arg(long, default_value_t = 0.5)]
+        interval: f64,
+        #[arg(long, default_value_t = 1.0)]
+        cooldown: f64,
+        #[arg(long, default_value_t = 1)]
+        max_triggers: usize,
+        #[arg(long, default_value_t = 60.0)]
+        timeout: f64,
+    },
+    /// Rolling in-memory frame + crash/ANR dashcam capture (works on Unity/Godot/Vulkan games).
+    Dashcam {
+        out_dir: PathBuf,
+        #[arg(long)]
+        pkg: Option<String>,
+        #[arg(long, default_value_t = 30.0)]
+        buffer_secs: f64,
+        #[arg(long, default_value_t = 60.0)]
+        duration: f64,
+        #[arg(long, default_value_t = 2.0)]
+        fps: f64,
+        #[arg(long, default_value_t = 720)]
+        max_dim: u32,
+        #[arg(long, default_value_t = 75)]
+        quality: u8,
+        #[arg(long)]
+        stop_on_crash: bool,
+    },
+    /// Parallel multi-phone fleet control across attached Android devices.
+    Fleet {
+        #[command(subcommand)]
+        sub: FleetCmd,
+    },
+    /// Opt-in stdio JSON-RPC 2.0 MCP server for MCP-only clients (Claude Desktop, Cursor, etc.).
+    Mcp,
     /// Run an unrestricted raw command via `adb shell` (explicit escape hatch).
     Shell {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -584,10 +689,37 @@ pub enum RecordCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum FleetCmd {
+    /// Query display and battery status across all (or selected) devices in parallel.
+    Status {
+        #[arg(long)]
+        serials: Option<String>,
+    },
+    /// Replay a JSON macro simultaneously across multiple phones.
+    Macro {
+        path: PathBuf,
+        #[arg(long)]
+        serials: Option<String>,
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+    /// Execute any phontrol subcommand in parallel across multiple phones.
+    Exec {
+        #[arg(long)]
+        serials: Option<String>,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum WifiCmd {
     Enable {
         #[arg(long, default_value_t = 5555)]
         port: u16,
+        /// Require a Tailscale WireGuard IP (100.64.0.0/10) instead of LAN Wi-Fi IP.
+        #[arg(long)]
+        tailscale: bool,
     },
     Disable,
 }
@@ -743,6 +875,17 @@ fn command_label(cmd: &Commands) -> &'static str {
         },
         Commands::Ime { .. } => "ime.restore",
         Commands::State { .. } => "state.reset",
+        Commands::Mirror { .. } => "mirror",
+        Commands::Pixel { .. } => "pixel",
+        Commands::DiffShot { .. } => "diff-shot",
+        Commands::Watch { .. } => "watch",
+        Commands::Dashcam { .. } => "dashcam",
+        Commands::Fleet { sub } => match sub {
+            FleetCmd::Status { .. } => "fleet.status",
+            FleetCmd::Macro { .. } => "fleet.macro",
+            FleetCmd::Exec { .. } => "fleet.exec",
+        },
+        Commands::Mcp => "mcp",
         Commands::Shell { .. } => "shell",
     }
 }
@@ -2287,14 +2430,17 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Commands::Wifi { sub } => match sub {
-            WifiCmd::Enable { port } => {
+            WifiCmd::Enable { port, tailscale } => {
                 let (adb, dev, store) = make_driver(cli, 10.0)?;
                 let _g = store.lock(lock_to)?;
-                let res = adb.wifi_enable(&dev, *port)?;
+                let res = adb.wifi_enable(&dev, *port, *tailscale)?;
                 store.save_wifi(&res)?;
                 let msg = format!(
-                    "wifi adb enabled: {} ({})",
+                    "wifi adb enabled: {} ({}; {})",
                     res["wifi_serial"].as_str().unwrap_or(""),
+                    res["transport_security"]
+                        .as_str()
+                        .unwrap_or("lan_unencrypted"),
                     res["warning"].as_str().unwrap_or("")
                 );
                 emit_ok(as_json, "wifi.enable", res, &msg, Some(&dev.serial));
@@ -2354,6 +2500,329 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 Ok(EXIT_OK)
             }
         },
+        Commands::Mirror {
+            bind,
+            port,
+            fps,
+            max_dim,
+            quality,
+            grid,
+            grid_step,
+            interactive,
+            allow_remote,
+            duration,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let res = run_mirror_server(
+                adb,
+                dev.clone(),
+                store,
+                MirrorConfig {
+                    bind: bind.clone(),
+                    port: *port,
+                    fps: *fps,
+                    max_dim: *max_dim,
+                    quality: *quality,
+                    grid: *grid,
+                    grid_step: *grid_step,
+                    interactive: *interactive,
+                    allow_remote: *allow_remote,
+                    duration_sec: *duration,
+                },
+            )?;
+            let msg = format!(
+                "mirror stopped ({} frames in {}s)",
+                res["frames_captured"], res["elapsed_sec"]
+            );
+            emit_ok(as_json, "mirror", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Pixel {
+            coord,
+            radius,
+            expect,
+            tolerance,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store);
+            let res = inspect_pixel(&drv, coord, *radius, expect.as_deref(), *tolerance)?;
+            let matched = res["matched"].as_bool();
+            let msg = match matched {
+                Some(true) => format!(
+                    "pixel({},{})={} MATCHED {} (dist={})",
+                    res["x"],
+                    res["y"],
+                    res["hex"].as_str().unwrap_or(""),
+                    expect.as_deref().unwrap_or(""),
+                    res["distance"]
+                ),
+                Some(false) => format!(
+                    "pixel({},{})={} MISMATCH expected {} (dist={} > tol={})",
+                    res["x"],
+                    res["y"],
+                    res["hex"].as_str().unwrap_or(""),
+                    expect.as_deref().unwrap_or(""),
+                    res["distance"],
+                    tolerance
+                ),
+                None => format!(
+                    "pixel({},{})={} rgb={}",
+                    res["x"],
+                    res["y"],
+                    res["hex"].as_str().unwrap_or(""),
+                    res["rgb"]
+                ),
+            };
+            if matched == Some(false) {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "ok": false,
+                            "command": "pixel",
+                            "device": dev.serial,
+                            "data": res,
+                            "error": { "code": "color_mismatch", "message": msg },
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    eprintln!("{msg}");
+                }
+                return Ok(EXIT_ERROR);
+            }
+            emit_ok(as_json, "pixel", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::DiffShot {
+            before,
+            after,
+            out,
+            threshold,
+            crop,
+        } => {
+            let res = diff_screenshots(before, after, out.as_deref(), *threshold, crop.as_deref())?;
+            let msg = format!(
+                "changed={}/{} ({}%) mean_diff={} bbox={}",
+                res["changed_pixels"],
+                res["total_pixels"],
+                res["changed_pct"],
+                res["mean_diff"],
+                res["diff_bbox"]
+            );
+            emit_ok(as_json, "diff-shot", res, &msg, None);
+            Ok(EXIT_OK)
+        }
+        Commands::Watch {
+            on_image,
+            on_text,
+            on_color,
+            ocr,
+            crop,
+            scales,
+            threshold,
+            tolerance,
+            then_action,
+            interval,
+            cooldown,
+            max_triggers,
+            timeout,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store);
+            let res = run_watch(
+                &drv,
+                &WatchSpec {
+                    on_image: on_image.clone(),
+                    on_text: on_text.clone(),
+                    on_color: on_color.clone(),
+                    use_ocr: *ocr,
+                    crop: crop.clone(),
+                    scales: scales.clone(),
+                    threshold: *threshold,
+                    tolerance: *tolerance,
+                    then_action: then_action.clone(),
+                    interval: *interval,
+                    cooldown: *cooldown,
+                    max_triggers: *max_triggers,
+                    timeout: *timeout,
+                },
+            )?;
+            let msg = format!(
+                "watch triggered {}x in {}s (action={})",
+                res["triggers_count"], res["elapsed_sec"], then_action
+            );
+            emit_ok(as_json, "watch", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Dashcam {
+            out_dir,
+            pkg,
+            buffer_secs,
+            duration,
+            fps,
+            max_dim,
+            quality,
+            stop_on_crash,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store);
+            let res = run_dashcam(
+                &drv,
+                out_dir,
+                &DashcamConfig {
+                    pkg: pkg.clone(),
+                    buffer_secs: *buffer_secs,
+                    duration_secs: *duration,
+                    fps: *fps,
+                    max_dim: *max_dim,
+                    quality: *quality,
+                    stop_on_crash: *stop_on_crash,
+                },
+            )?;
+            let msg = format!(
+                "dashcam saved {} frames (crash_lines={}, status={}, out={})",
+                res["ring_frames_saved"],
+                res["crash_lines"],
+                res["status"].as_str().unwrap_or(""),
+                res["out_dir"].as_str().unwrap_or("")
+            );
+            emit_ok(as_json, "dashcam", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Fleet { sub } => {
+            if cli.serial.is_some() {
+                return Err(PhontrolError::validation(
+                    "conflicting_selector",
+                    "Do not combine global `-s/--serial` with `fleet`; use `fleet <subcommand> --serials s1,s2`.",
+                ));
+            }
+            match sub {
+                FleetCmd::Status { serials } => {
+                    let adb = RealAdb::new()?;
+                    let targets = resolve_fleet_serials(&adb, serials.as_deref())?;
+                    let res = run_fleet_status(&adb, &targets);
+                    let lines: Vec<String> = res["devices"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|d| {
+                                    let ser = d["serial"].as_str().unwrap_or("");
+                                    if d["ok"].as_bool() == Some(true) {
+                                        format!(
+                                            "{ser}\t{}x{} app={} bat={}% ({}ms)",
+                                            d["display"]["width"],
+                                            d["display"]["height"],
+                                            d["display"]["app_pkg"].as_str().unwrap_or(""),
+                                            d["battery"]["level_pct"],
+                                            d["elapsed_ms"]
+                                        )
+                                    } else {
+                                        format!(
+                                            "{ser}\tERR {}",
+                                            d["error"]["message"].as_str().unwrap_or("failed")
+                                        )
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let failed = res["failed"].as_u64().unwrap_or(0);
+                    if failed == 0 {
+                        emit_ok(as_json, "fleet.status", res, &lines.join("\n"), None);
+                        Ok(EXIT_OK)
+                    } else {
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&json!({
+                                    "ok": false,
+                                    "command": "fleet.status",
+                                    "data": res,
+                                    "error": {
+                                        "code": "fleet_partial_failure",
+                                        "message": format!("{failed} fleet device(s) failed."),
+                                    }
+                                }))
+                                .unwrap()
+                            );
+                        } else {
+                            println!("{}", lines.join("\n"));
+                        }
+                        Ok(EXIT_ERROR)
+                    }
+                }
+                FleetCmd::Macro {
+                    path,
+                    serials,
+                    continue_on_error,
+                } => {
+                    let adb = RealAdb::new()?;
+                    let targets = resolve_fleet_serials(&adb, serials.as_deref())?;
+                    let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+                    let (res, code) = run_fleet_macro(
+                        &adb,
+                        &state_dir,
+                        &targets,
+                        path,
+                        *continue_on_error,
+                        lock_to,
+                    )?;
+                    let msg = format!(
+                        "fleet macro: {}/{} succeeded ({}ms)",
+                        res["succeeded"], res["total"], res["elapsed_ms"]
+                    );
+                    if code == EXIT_OK {
+                        emit_ok(as_json, "fleet.macro", res, &msg, None);
+                    } else if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&json!({
+                                "ok": false,
+                                "command": "fleet.macro",
+                                "data": res,
+                                "error": { "code": "fleet_partial_failure", "message": msg }
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    Ok(code)
+                }
+                FleetCmd::Exec { serials, args } => {
+                    let adb = RealAdb::new()?;
+                    let targets = resolve_fleet_serials(&adb, serials.as_deref())?;
+                    let (res, code) =
+                        run_fleet_exec(&targets, args, cli.state_dir.as_deref(), lock_to)?;
+                    let msg = format!(
+                        "fleet exec: {}/{} succeeded ({}ms)",
+                        res["succeeded"], res["total"], res["elapsed_ms"]
+                    );
+                    if code == EXIT_OK {
+                        emit_ok(as_json, "fleet.exec", res, &msg, None);
+                    } else if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&json!({
+                                "ok": false,
+                                "command": "fleet.exec",
+                                "data": res,
+                                "error": { "code": "fleet_partial_failure", "message": msg }
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    Ok(code)
+                }
+            }
+        }
+        Commands::Mcp => {
+            run_mcp_stdio(cli.serial.as_deref(), cli.state_dir.clone(), lock_to)?;
+            Ok(EXIT_OK)
+        }
         Commands::Shell { command } => {
             let (adb, dev, _) = make_driver(cli, 10.0)?;
             let raw_cmd = command.join(" ");

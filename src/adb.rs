@@ -230,6 +230,25 @@ pub fn validate_device_path(remote_path: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn is_tailscale_ip(ip: &str) -> bool {
+    let Ok(addr) = ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let o = addr.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+pub fn classify_host_security(host: &str) -> &'static str {
+    let h = host.trim().to_ascii_lowercase();
+    if matches!(h.as_str(), "127.0.0.1" | "::1" | "[::1]" | "localhost") {
+        "loopback"
+    } else if is_tailscale_ip(&h) {
+        "cgnat_or_tailscale"
+    } else {
+        "remote_unencrypted"
+    }
+}
+
 pub fn compute_device_key(hw_serial: &str, transport_serial: &str) -> (String, bool) {
     let cleaned = hw_serial.trim();
     let low = cleaned.to_lowercase();
@@ -569,6 +588,24 @@ pub trait AdbClient {
         }))
     }
 
+    fn device_tailscale_ip(&self, serial: &str, timeout_sec: f64) -> Option<String> {
+        static INET_RE: OnceLock<Regex> = OnceLock::new();
+        let inet_re = INET_RE.get_or_init(|| Regex::new(r"inet\s+(\d+\.\d+\.\d+\.\d+)/").unwrap());
+        // Strictly inspect `tailscale0` only — never scan arbitrary interfaces
+        // (such as cellular CGNAT `rmnet0`) which also use 100.64.0.0/10.
+        if let Ok(out) = self.shell_args(
+            serial,
+            &["ip", "-f", "inet", "addr", "show", "tailscale0"],
+            timeout_sec,
+            false,
+        ) && let Some(cap) = inet_re.captures(&out)
+            && is_tailscale_ip(&cap[1])
+        {
+            return Some(cap[1].to_string());
+        }
+        None
+    }
+
     fn device_wifi_ip(&self, serial: &str, timeout_sec: f64) -> Result<String> {
         static INET_RE: OnceLock<Regex> = OnceLock::new();
         static SRC_RE: OnceLock<Regex> = OnceLock::new();
@@ -593,7 +630,12 @@ pub trait AdbClient {
         ))
     }
 
-    fn wifi_enable(&self, resolved: &ResolvedDevice, port: u16) -> Result<Value> {
+    fn wifi_enable(
+        &self,
+        resolved: &ResolvedDevice,
+        port: u16,
+        tailscale_only: bool,
+    ) -> Result<Value> {
         if port < 1024 {
             return Err(PhontrolError::validation(
                 "invalid_port",
@@ -609,7 +651,17 @@ pub trait AdbClient {
                 ),
             ));
         }
-        let ip = self.device_wifi_ip(&resolved.serial, 8.0)?;
+        let (ip, is_ts) = if tailscale_only {
+            let ts_ip = self.device_tailscale_ip(&resolved.serial, 8.0).ok_or_else(|| {
+                PhontrolError::new(
+                    "tailscale_ip_not_found",
+                    "No Tailscale IP (100.64.0.0/10) found on interface `tailscale0`. Connect Tailscale on the phone, or omit --tailscale for LAN Wi-Fi.",
+                )
+            })?;
+            (ts_ip, true)
+        } else {
+            (self.device_wifi_ip(&resolved.serial, 8.0)?, false)
+        };
         let target = format!("{ip}:{port}");
         let port_s = port.to_string();
         self.run(&["tcpip", &port_s], Some(&resolved.serial), 15.0, true)?;
@@ -648,12 +700,25 @@ pub trait AdbClient {
             return Err(err);
         }
 
+        let transport_security = if is_ts {
+            "tailscale_interface_selected"
+        } else {
+            "lan_unencrypted"
+        };
+        let warning = if is_ts {
+            "Selected device `tailscale0` address (verify your host routes 100.64.0.0/10 over Tailscale). Note: Android adbd listens on 0.0.0.0:<port> across all interfaces until `phontrol wifi disable`."
+        } else {
+            "ADB over TCP/IP is unencrypted on your local network and adbd listens on 0.0.0.0:<port>. Prefer --tailscale on a private tailnet or trusted Wi-Fi."
+        };
         Ok(json!({
             "usb_serial": resolved.serial,
             "wifi_serial": target,
             "ip": ip,
             "port": port,
-            "warning": "ADB over TCP/IP is unencrypted on your local network. Use only on trusted Wi-Fi or Tailscale.",
+            "tailscale": is_ts,
+            "transport_security": transport_security,
+            "adbd_listener_exposure": format!("0.0.0.0:{port}"),
+            "warning": warning,
         }))
     }
 
@@ -786,19 +851,384 @@ pub trait AdbClient {
 
 #[derive(Debug, Clone)]
 pub struct RealAdb {
-    pub adb_bin: String,
+    pub adb_bin: Option<String>,
     pub endpoint: AdbEndpoint,
+}
+
+const MAX_ADB_WIRE_BYTES: usize = 64 * 1024 * 1024;
+
+enum WireDispatchError {
+    /// Failed before the remote command started executing (safe to fall back to `adb` CLI).
+    PreDispatch(PhontrolError),
+    /// Failed after the remote command was accepted and started executing (MUST NOT replay).
+    PostDispatch(PhontrolError),
+}
+
+fn is_io_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn read_exact_with_deadline<R: Read>(
+    stream: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+    timeout_label: &str,
+) -> std::result::Result<(), PhontrolError> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        if Instant::now() >= deadline {
+            return Err(PhontrolError::timeout(timeout_label, None));
+        }
+        match stream.read(&mut buf[offset..]) {
+            Ok(0) => {
+                return Err(PhontrolError::new(
+                    "adb_protocol_error",
+                    "Unexpected EOF while reading ADB wire stream.",
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_io_timeout(&e) => {
+                return Err(PhontrolError::timeout(timeout_label, None));
+            }
+            Err(e) => {
+                return Err(PhontrolError::new(
+                    "adb_wire_error",
+                    format!("ADB wire read failed: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decode an ADB `shell,v2` framed stream into stdout, stderr, and required 1-byte exit status.
+/// Never fabricates exit code 0 on premature EOF or malformed exit packets.
+pub fn decode_shell_v2_stream<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    timeout_sec: f64,
+    mut set_timeout: impl FnMut(Duration),
+) -> Result<CmdOutput> {
+    let timeout_msg = format!("ADB shell timed out after {:.1}s.", timeout_sec);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let exit_code: Option<i32>;
+
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(PhontrolError::timeout(&timeout_msg, None));
+        }
+        set_timeout(rem);
+
+        let mut hdr = [0u8; 5];
+        read_exact_with_deadline(reader, &mut hdr, deadline, &timeout_msg)?;
+
+        let id = hdr[0];
+        let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if len > MAX_ADB_WIRE_BYTES
+            || stdout
+                .len()
+                .saturating_add(stderr.len())
+                .saturating_add(len)
+                > MAX_ADB_WIRE_BYTES
+        {
+            return Err(PhontrolError::new(
+                "adb_wire_error",
+                "ADB shell_v2 output exceeded 64 MiB cap.",
+            ));
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(PhontrolError::timeout(&timeout_msg, None));
+            }
+            set_timeout(rem);
+            read_exact_with_deadline(reader, &mut payload, deadline, &timeout_msg)?;
+        }
+        match id {
+            1 => stdout.extend_from_slice(&payload),
+            2 => stderr.extend_from_slice(&payload),
+            3 => {
+                if payload.len() != 1 {
+                    return Err(PhontrolError::new(
+                        "adb_protocol_error",
+                        format!(
+                            "ADB shell_v2 exit packet had invalid length {} (expected 1).",
+                            payload.len()
+                        ),
+                    ));
+                }
+                exit_code = Some(payload[0] as i32);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let code = exit_code.ok_or_else(|| {
+        PhontrolError::new(
+            "adb_protocol_error",
+            "ADB shell_v2 stream ended without an exit status packet.",
+        )
+    })?;
+    Ok(CmdOutput {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        returncode: code,
+    })
 }
 
 impl RealAdb {
     pub fn new() -> Result<Self> {
         let endpoint = resolve_adb_endpoint()?;
-        let adb_bin = find_adb_binary()?;
-        Ok(Self { adb_bin, endpoint })
+        let adb_bin = find_adb_binary().ok();
+        let client = Self { adb_bin, endpoint };
+        if client.adb_bin.is_none() && client.open_adb_socket(1.5).is_err() {
+            return Err(PhontrolError::device(
+                "adb_not_found",
+                "Could not find `adb` on PATH and no running ADB server answered on the configured TCP endpoint.",
+            ));
+        }
+        Ok(client)
     }
 
-    fn build_cmd(&self, args: &[&str], serial: Option<&str>) -> Command {
-        let mut cmd = Command::new(&self.adb_bin);
+    pub fn open_adb_socket(&self, timeout_sec: f64) -> Result<TcpStream> {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec.clamp(0.2, 120.0));
+        self.open_adb_socket_until(deadline, timeout_sec)
+    }
+
+    fn open_adb_socket_until(&self, deadline: Instant, timeout_sec: f64) -> Result<TcpStream> {
+        let addr_str = format!("{}:{}", self.endpoint.host, self.endpoint.port);
+        let addrs: Vec<std::net::SocketAddr> = addr_str
+            .to_socket_addrs()
+            .map_err(|e| {
+                PhontrolError::device(
+                    "adb_connect_failed",
+                    format!("Invalid ADB address {addr_str}: {e}"),
+                )
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(PhontrolError::device(
+                "adb_connect_failed",
+                format!("Could not resolve {addr_str}"),
+            ));
+        }
+        let mut last_err: Option<std::io::Error> = None;
+        for addr in addrs {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(PhontrolError::timeout(
+                    format!(
+                        "ADB connect to {addr_str} timed out after {:.1}s.",
+                        timeout_sec
+                    ),
+                    None,
+                ));
+            }
+            match TcpStream::connect_timeout(&addr, rem) {
+                Ok(stream) => {
+                    let rem_after = deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(50));
+                    let _ = stream.set_read_timeout(Some(rem_after));
+                    let _ = stream.set_write_timeout(Some(rem_after));
+                    return Ok(stream);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
+            if is_io_timeout(&e) {
+                return Err(PhontrolError::timeout(
+                    format!(
+                        "ADB connect to {addr_str} timed out after {:.1}s.",
+                        timeout_sec
+                    ),
+                    None,
+                ));
+            }
+            return Err(PhontrolError::device(
+                "adb_connect_failed",
+                format!("ADB socket connect failed ({addr_str}): {e}"),
+            ));
+        }
+        Err(PhontrolError::device(
+            "adb_connect_failed",
+            format!("ADB socket connect failed ({addr_str})"),
+        ))
+    }
+
+    pub fn tcp_host_query(&self, query: &str, timeout_sec: f64) -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec.clamp(0.2, 120.0));
+        let timeout_msg = format!("ADB host query timed out after {:.1}s.", timeout_sec);
+        let mut stream = self.open_adb_socket_until(deadline, timeout_sec)?;
+        adb_wire_send(&mut stream, query, deadline, &timeout_msg)?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)?;
+        let mut len_buf = [0u8; 4];
+        read_exact_with_deadline(&mut stream, &mut len_buf, deadline, &timeout_msg)?;
+        let len_str = std::str::from_utf8(&len_buf).map_err(|_| {
+            PhontrolError::new("adb_protocol_error", "Non-UTF8 ADB wire length prefix.")
+        })?;
+        if !len_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PhontrolError::new(
+                "adb_protocol_error",
+                format!("Invalid ADB wire length {len_str:?}"),
+            ));
+        }
+        let n = usize::from_str_radix(len_str, 16).map_err(|_| {
+            PhontrolError::new(
+                "adb_protocol_error",
+                format!("Invalid ADB wire length {len_str:?}"),
+            )
+        })?;
+        if n > MAX_ADB_WIRE_BYTES {
+            return Err(PhontrolError::new(
+                "adb_wire_error",
+                "ADB wire response exceeded 64 MiB cap.",
+            ));
+        }
+        let mut body = vec![0u8; n];
+        if n > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(PhontrolError::timeout(&timeout_msg, None));
+            }
+            let _ = stream.set_read_timeout(Some(rem));
+            read_exact_with_deadline(&mut stream, &mut body, deadline, &timeout_msg)?;
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// Execute a device shell command directly over the ADB TCP wire protocol (`shell,v2`) with zero subprocesses.
+    fn tcp_shell_v2(
+        &self,
+        serial: &str,
+        cmd: &str,
+        timeout_sec: f64,
+    ) -> std::result::Result<CmdOutput, WireDispatchError> {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec.clamp(0.1, 300.0));
+        let timeout_msg = format!("ADB shell timed out after {:.1}s.", timeout_sec);
+        let mut stream = self
+            .open_adb_socket_until(deadline, timeout_sec)
+            .map_err(WireDispatchError::PreDispatch)?;
+        adb_wire_send(
+            &mut stream,
+            &format!("host:transport:{serial}"),
+            deadline,
+            &timeout_msg,
+        )
+        .map_err(WireDispatchError::PreDispatch)?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)
+            .map_err(WireDispatchError::PreDispatch)?;
+        adb_wire_send(
+            &mut stream,
+            &format!("shell,v2,TERM=dumb:{cmd}"),
+            deadline,
+            &timeout_msg,
+        )
+        .map_err(WireDispatchError::PreDispatch)?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)
+            .map_err(WireDispatchError::PreDispatch)?;
+
+        // Command has now started on the device — NEVER replay on any subsequent error!
+        // Close remote stdin (shell,v2 ID_CLOSE_STDIN = 4, 0-byte payload) so commands
+        // reading stdin receive EOF just like `Stdio::null()` on the CLI backend.
+        let _ = stream.write_all(&[4, 0, 0, 0, 0]);
+
+        let mut raw_stream = stream.try_clone().map_err(|e| {
+            WireDispatchError::PostDispatch(PhontrolError::new(
+                "adb_wire_error",
+                format!("ADB socket clone failed: {e}"),
+            ))
+        })?;
+        decode_shell_v2_stream(&mut raw_stream, deadline, timeout_sec, |rem| {
+            let _ = stream.set_read_timeout(Some(rem));
+        })
+        .map_err(WireDispatchError::PostDispatch)
+    }
+
+    /// Execute a raw binary `exec:` stream (e.g. `screencap -p`) directly over ADB TCP with zero subprocesses.
+    fn tcp_exec_bytes(
+        &self,
+        serial: &str,
+        cmd: &str,
+        timeout_sec: f64,
+    ) -> std::result::Result<Vec<u8>, WireDispatchError> {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec.clamp(0.1, 300.0));
+        let timeout_msg = format!("ADB exec timed out after {:.1}s.", timeout_sec);
+        let mut stream = self
+            .open_adb_socket_until(deadline, timeout_sec)
+            .map_err(WireDispatchError::PreDispatch)?;
+        adb_wire_send(
+            &mut stream,
+            &format!("host:transport:{serial}"),
+            deadline,
+            &timeout_msg,
+        )
+        .map_err(WireDispatchError::PreDispatch)?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)
+            .map_err(WireDispatchError::PreDispatch)?;
+        adb_wire_send(&mut stream, &format!("exec:{cmd}"), deadline, &timeout_msg)
+            .map_err(WireDispatchError::PreDispatch)?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)
+            .map_err(WireDispatchError::PreDispatch)?;
+
+        // Command is now running — NEVER replay after OKAY.
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 32 * 1024];
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(WireDispatchError::PostDispatch(PhontrolError::timeout(
+                    &timeout_msg,
+                    None,
+                )));
+            }
+            let _ = stream.set_read_timeout(Some(rem));
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_ADB_WIRE_BYTES {
+                        return Err(WireDispatchError::PostDispatch(PhontrolError::new(
+                            "adb_wire_error",
+                            "ADB exec output exceeded 64 MiB limit.",
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if is_io_timeout(&e) => {
+                    return Err(WireDispatchError::PostDispatch(PhontrolError::timeout(
+                        &timeout_msg,
+                        None,
+                    )));
+                }
+                Err(e) => {
+                    return Err(WireDispatchError::PostDispatch(PhontrolError::new(
+                        "adb_wire_error",
+                        format!("ADB exec read failed: {e}"),
+                    )));
+                }
+            }
+        }
+        Ok(buf)
+    }
+
+    fn build_cmd(&self, args: &[&str], serial: Option<&str>) -> Result<Command> {
+        let bin = self.adb_bin.as_deref().ok_or_else(|| {
+            PhontrolError::device(
+                "adb_not_found",
+                "This operation requires the `adb` binary on PATH.",
+            )
+        })?;
+        let mut cmd = Command::new(bin);
         cmd.arg("-H").arg(&self.endpoint.host);
         cmd.arg("-P").arg(self.endpoint.port.to_string());
         if let Some(s) = serial {
@@ -808,7 +1238,7 @@ impl RealAdb {
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        cmd
+        Ok(cmd)
     }
 
     fn run_raw_bytes(
@@ -817,24 +1247,26 @@ impl RealAdb {
         serial: Option<&str>,
         timeout_sec: f64,
     ) -> Result<(Vec<u8>, Vec<u8>, i32)> {
-        let mut child = self.build_cmd(args, serial).spawn().map_err(|e| {
+        let mut child = self.build_cmd(args, serial)?.spawn().map_err(|e| {
             PhontrolError::device(
                 "adb_not_found",
-                format!("Failed to execute adb ({}): {e}", self.adb_bin),
+                format!("Failed to execute adb ({:?}): {e}", self.adb_bin),
             )
         })?;
 
-        let mut stdout_pipe = child.stdout.take().unwrap();
-        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stdout_pipe = child.stdout.take().unwrap();
+        let stderr_pipe = child.stderr.take().unwrap();
 
         let out_handle = thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf);
+            let mut limited = stdout_pipe.take((MAX_ADB_WIRE_BYTES + 1) as u64);
+            let _ = limited.read_to_end(&mut buf);
             buf
         });
         let err_handle = thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf);
+            let mut limited = stderr_pipe.take((MAX_ADB_WIRE_BYTES + 1) as u64);
+            let _ = limited.read_to_end(&mut buf);
             buf
         });
 
@@ -871,6 +1303,12 @@ impl RealAdb {
 
         let stdout = out_handle.join().unwrap_or_default();
         let stderr = err_handle.join().unwrap_or_default();
+        if stdout.len() > MAX_ADB_WIRE_BYTES || stderr.len() > MAX_ADB_WIRE_BYTES {
+            return Err(PhontrolError::new(
+                "adb_wire_error",
+                "ADB subprocess output exceeded 64 MiB cap.",
+            ));
+        }
         Ok((stdout, stderr, status.code().unwrap_or(-1)))
     }
 }
@@ -887,16 +1325,59 @@ impl AdbClient for RealAdb {
         timeout_sec: f64,
         check: bool,
     ) -> Result<CmdOutput> {
-        let (out_b, err_b, code) = self.run_raw_bytes(args, serial, timeout_sec)?;
-        let stdout = String::from_utf8_lossy(&out_b).into_owned();
-        let stderr = String::from_utf8_lossy(&err_b).into_owned();
-        if check && code != 0 {
-            let msg = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else if !stdout.trim().is_empty() {
-                stdout.trim().to_string()
+        let started = Instant::now();
+        // Fast zero-subprocess native TCP wire paths for `devices -l` and `shell <cmd>`.
+        let wire_out: Option<CmdOutput> = if args == ["devices", "-l"] && serial.is_none() {
+            match self.tcp_host_query("host:devices-l", timeout_sec) {
+                Ok(body) => Some(CmdOutput {
+                    stdout: format!("List of devices attached\n{body}"),
+                    stderr: String::new(),
+                    returncode: 0,
+                }),
+                Err(e) if e.exit_code == crate::errors::EXIT_TIMEOUT => return Err(e),
+                Err(_) if self.adb_bin.is_some() => None,
+                Err(e) => return Err(e),
+            }
+        } else if args.len() == 2
+            && args[0] == "shell"
+            && let Some(ser) = serial
+        {
+            match self.tcp_shell_v2(ser, args[1], timeout_sec) {
+                Ok(out) => Some(out),
+                // NEVER fall back/replay after the command was dispatched!
+                Err(WireDispatchError::PostDispatch(e)) => return Err(e),
+                Err(WireDispatchError::PreDispatch(e))
+                    if e.exit_code == crate::errors::EXIT_TIMEOUT =>
+                {
+                    return Err(e);
+                }
+                Err(WireDispatchError::PreDispatch(_)) if self.adb_bin.is_some() => None,
+                Err(WireDispatchError::PreDispatch(e)) => return Err(e),
+            }
+        } else {
+            None
+        };
+
+        let out = if let Some(w) = wire_out {
+            w
+        } else {
+            let rem = (timeout_sec - started.elapsed().as_secs_f64()).max(0.1);
+            let (out_b, err_b, code) = self.run_raw_bytes(args, serial, rem)?;
+            CmdOutput {
+                stdout: String::from_utf8_lossy(&out_b).into_owned(),
+                stderr: String::from_utf8_lossy(&err_b).into_owned(),
+                returncode: code,
+            }
+        };
+
+        if check && out.returncode != 0 {
+            let msg = if !out.stderr.trim().is_empty() {
+                out.stderr.trim().to_string()
+            } else if !out.stdout.trim().is_empty() {
+                out.stdout.trim().to_string()
             } else {
-                format!("adb {:?} exited with code {code}", args)
+                let sub = args.first().copied().unwrap_or("adb");
+                format!("adb `{sub}` exited with code {}", out.returncode)
             };
             let low = msg.to_lowercase();
             if low.contains("device offline")
@@ -908,21 +1389,37 @@ impl AdbClient for RealAdb {
             }
             return Err(PhontrolError::new("adb_failed", msg));
         }
-        Ok(CmdOutput {
-            stdout,
-            stderr,
-            returncode: code,
-        })
+        Ok(out)
     }
 
     fn run_bytes(&self, args: &[&str], serial: Option<&str>, timeout_sec: f64) -> Result<Vec<u8>> {
-        let (out_b, err_b, code) = self.run_raw_bytes(args, serial, timeout_sec)?;
+        let started = Instant::now();
+        if args.len() >= 2
+            && args[0] == "exec-out"
+            && let Some(ser) = serial
+        {
+            let cmd = quote_shell_args(&args[1..]);
+            match self.tcp_exec_bytes(ser, &cmd, timeout_sec) {
+                Ok(bytes) => return Ok(bytes),
+                Err(WireDispatchError::PostDispatch(e)) => return Err(e),
+                Err(WireDispatchError::PreDispatch(e))
+                    if e.exit_code == crate::errors::EXIT_TIMEOUT =>
+                {
+                    return Err(e);
+                }
+                Err(WireDispatchError::PreDispatch(_)) if self.adb_bin.is_some() => {}
+                Err(WireDispatchError::PreDispatch(e)) => return Err(e),
+            }
+        }
+        let rem = (timeout_sec - started.elapsed().as_secs_f64()).max(0.1);
+        let (out_b, err_b, code) = self.run_raw_bytes(args, serial, rem)?;
         if code != 0 {
             let msg = String::from_utf8_lossy(&err_b).trim().to_string();
             return Err(PhontrolError::new(
                 "adb_failed",
                 if msg.is_empty() {
-                    format!("adb {:?} exited with code {code}", args)
+                    let sub = args.first().copied().unwrap_or("adb");
+                    format!("adb `{sub}` exited with code {code}")
                 } else {
                     msg
                 },
@@ -937,71 +1434,105 @@ impl AdbClient for RealAdb {
         device_port: u16,
         timeout_sec: f64,
     ) -> Result<TcpStream> {
-        let addr_str = format!("{}:{}", self.endpoint.host, self.endpoint.port);
-        let addr = addr_str
-            .to_socket_addrs()
-            .map_err(|e| {
-                PhontrolError::device(
-                    "adb_connect_failed",
-                    format!("Invalid ADB address {addr_str}: {e}"),
-                )
-            })?
-            .next()
-            .ok_or_else(|| {
-                PhontrolError::device(
-                    "adb_connect_failed",
-                    format!("Could not resolve {addr_str}"),
-                )
-            })?;
-
-        let dur = Duration::from_secs_f64(timeout_sec.max(0.5));
-        let mut stream = TcpStream::connect_timeout(&addr, dur).map_err(|e| {
-            PhontrolError::device(
-                "adb_connect_failed",
-                format!("ADB socket connect failed: {e}"),
-            )
-        })?;
-        let _ = stream.set_read_timeout(Some(dur));
-        let _ = stream.set_write_timeout(Some(dur));
-
-        adb_wire_send(&mut stream, &format!("host:transport:{serial}"))?;
-        adb_wire_expect_okay(&mut stream)?;
-        adb_wire_send(&mut stream, &format!("tcp:{device_port}"))?;
-        adb_wire_expect_okay(&mut stream)?;
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec.clamp(0.2, 120.0));
+        let timeout_msg = format!(
+            "ADB tcp:{device_port} connect timed out after {:.1}s.",
+            timeout_sec
+        );
+        let mut stream = self.open_adb_socket_until(deadline, timeout_sec)?;
+        adb_wire_send(
+            &mut stream,
+            &format!("host:transport:{serial}"),
+            deadline,
+            &timeout_msg,
+        )?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)?;
+        adb_wire_send(
+            &mut stream,
+            &format!("tcp:{device_port}"),
+            deadline,
+            &timeout_msg,
+        )?;
+        adb_wire_expect_okay(&mut stream, deadline, &timeout_msg)?;
         Ok(stream)
     }
 }
 
-fn adb_wire_send(stream: &mut TcpStream, payload: &str) -> Result<()> {
+fn adb_wire_send(
+    stream: &mut TcpStream,
+    payload: &str,
+    deadline: Instant,
+    timeout_label: &str,
+) -> Result<()> {
+    if payload.len() > 0xffff {
+        return Err(PhontrolError::new(
+            "adb_protocol_error",
+            format!(
+                "ADB wire request length {} exceeds 65535-byte protocol limit.",
+                payload.len()
+            ),
+        ));
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(PhontrolError::timeout(timeout_label, None));
+    }
+    let _ = stream.set_write_timeout(Some(rem));
     let msg = format!("{:04x}{}", payload.len(), payload);
-    stream
-        .write_all(msg.as_bytes())
-        .map_err(|e| PhontrolError::new("adb_wire_error", format!("ADB wire write failed: {e}")))?;
+    stream.write_all(msg.as_bytes()).map_err(|e| {
+        if is_io_timeout(&e) {
+            PhontrolError::timeout(timeout_label, None)
+        } else {
+            PhontrolError::new("adb_wire_error", format!("ADB wire write failed: {e}"))
+        }
+    })?;
     Ok(())
 }
 
-fn adb_wire_expect_okay(stream: &mut TcpStream) -> Result<()> {
+fn adb_wire_expect_okay(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    timeout_label: &str,
+) -> Result<()> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(PhontrolError::timeout(timeout_label, None));
+    }
+    let _ = stream.set_read_timeout(Some(rem));
     let mut status = [0u8; 4];
-    stream
-        .read_exact(&mut status)
-        .map_err(|e| PhontrolError::new("adb_wire_error", format!("ADB wire read failed: {e}")))?;
+    read_exact_with_deadline(stream, &mut status, deadline, timeout_label)?;
     if &status == b"OKAY" {
         return Ok(());
     }
+    if &status != b"FAIL" {
+        return Err(PhontrolError::new(
+            "adb_protocol_error",
+            format!(
+                "Unexpected ADB wire status {:?} (expected OKAY or FAIL).",
+                String::from_utf8_lossy(&status)
+            ),
+        ));
+    }
     let mut len_buf = [0u8; 4];
-    let reason = if stream.read_exact(&mut len_buf).is_ok() {
-        let len_hex = String::from_utf8_lossy(&len_buf);
-        let n = usize::from_str_radix(len_hex.trim(), 16)
-            .unwrap_or(0)
-            .min(1024);
-        let mut msg = vec![0u8; n];
-        let _ = stream.read_exact(&mut msg);
-        String::from_utf8_lossy(&msg).into_owned()
-    } else {
-        String::from_utf8_lossy(&status).into_owned()
-    };
+    read_exact_with_deadline(stream, &mut len_buf, deadline, timeout_label)?;
+    let len_str = std::str::from_utf8(&len_buf).map_err(|_| {
+        PhontrolError::new("adb_protocol_error", "Malformed non-UTF8 ADB FAIL length.")
+    })?;
+    if !len_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PhontrolError::new(
+            "adb_protocol_error",
+            format!("Malformed ADB FAIL length {len_str:?}."),
+        ));
+    }
+    let n = usize::from_str_radix(len_str, 16)
+        .map_err(|_| PhontrolError::new("adb_protocol_error", "Malformed ADB FAIL length."))?
+        .min(4096);
+    let mut msg = vec![0u8; n];
+    if n > 0 {
+        read_exact_with_deadline(stream, &mut msg, deadline, timeout_label)?;
+    }
     Err(PhontrolError::new(
         "adb_wire_failed",
-        format!("ADB wire error: {reason}"),
+        format!("ADB wire FAIL: {}", String::from_utf8_lossy(&msg)),
     ))
 }

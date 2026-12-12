@@ -2,6 +2,21 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.5.0] - 2026-12-12
+
+### Added — Six Rust-Powered Superpowers & Security Hardening
+- **Live Browser Mirror (`phontrol mirror`):** Zero-dependency loopback MJPEG server (`127.0.0.1:8787`) with live `[ref]` SVG overlays (read-only snapshot peek), hover device coordinates, animated agent tap ripples (recorded only while mirror is active, 15s TTL, `0600` permissions), strict `Host` DNS-rebinding defense, `Content-Security-Policy: frame-ancestors 'none'`, bounded concurrency/headers, explicit `--allow-remote` gate for non-loopback binds, and opt-in `--interactive` click-to-tap authenticated via a per-run random control token + exact `Origin` & `Content-Type`.
+- **Zero-Token Watchers, Pixel Probes & Visual Regression Diffs (`watch`, `pixel`, `diff-shot`):**
+  - `phontrol watch --on-image|--on-text|--on-color --then none|tap|hold:<ms>|key:<name>|popup-dismiss` runs reactive local loops with monotonic deadlines, per-action locking, crop enforcement, and non-granting `dismiss` popup policy.
+  - `phontrol pixel <x,y> [--radius N] [--expect #RRGGBB] [--tolerance F]` samples averaged RGB/hex and exits non-zero on color mismatch.
+  - `phontrol diff-shot <before> <after> [--out diff.png] [--threshold N] [--crop X,Y,W,H]` computes exact channel-level `mean_diff`, `changed_pixels`, `diff_bbox`, and crimson-highlighted visual diff PNGs with a 40 MP decode budget.
+- **Rolling Game Dashcam (`phontrol dashcam`):** Bounded 64 MiB / time-window in-memory ring buffer capturing frames, active vs. frozen pacing (works on Unity/Godot/Vulkan games where `gfxinfo` has 0 frames), Java + native (`DEBUG`/`Fatal signal`) crash attribution with `--stop-on-crash --pkg`, clean output staging, and bounded `ffmpeg` MP4 assembly at true capture framerate.
+- **Native ADB TCP Wire Protocol + Tailscale Security (`src/adb.rs`, `src/doctor.rs`):** Direct zero-subprocess `host:devices-l`, `shell,v2` (with strict 1-byte exit-packet verification, `ID_CLOSE_STDIN`, and zero post-dispatch replay), and shell-quoted `exec:` over raw `TcpStream` with monotonic deadlines and 64 MiB output caps across both wire and CLI backends. `phontrol wifi enable --tailscale` strictly inspects `tailscale0` (`100.64.0.0/10`) and reports `adbd` listener exposure (`0.0.0.0:<port>`); `phontrol doctor` audits endpoint security and validates `host:version` hex.
+- **Parallel Multi-Phone Fleet (`phontrol fleet status|macro|exec`):** Bounded OS-thread fan-out with physical `device_key` deduplication, strict routing-override & nested-fleet guards, shared-output `{serial}` conflict checks, bounded child output/timeouts, and matching JSON envelope `ok` status.
+- **Frictionless Distribution & Opt-In MCP (`install.sh`, `Formula/phontrol.rb`, `phontrol mcp`):**
+  - Single-tag-resolved, HTTPS-only, SHA-256-verified, smoke-tested atomic `install.sh` + Homebrew formula.
+  - Opt-in zero-extra-dependency stdio JSON-RPC 2.0 MCP server (`phontrol mcp`) exposing 15 tools with strict lifecycle (`initialize` gating), bounded stdio framing, and upfront typed argument validation.
+
 ## [0.4.0] - 2026-12-12
 
 ### Changed — Full Rust Rewrite (`~3.9 MB` single binary, `~4 ms` startup)

@@ -174,6 +174,23 @@ pub fn filter_logcat_lines(
             in_anr_pid = None;
         }
 
+        // Native crash attribution (Unity/Godot/Vulkan/C++ tombstones & Fatal signal).
+        if (tag == "DEBUG"
+            && (msg.contains(&format!(">>> {pkg} <<<"))
+                || (live_pids.contains(&pid)
+                    && (msg.contains("signal ") || msg.contains("backtrace:")))))
+            || (tag == "libc" && msg.contains("Fatal signal") && live_pids.contains(&pid))
+        {
+            matched.push(LogEntry {
+                attribution: "native_crash".to_string(),
+                level,
+                tag,
+                pid: Some(pid),
+                line: raw_line.to_string(),
+            });
+            continue;
+        }
+
         if crash_only || level_rank(&level) < min_rank {
             continue;
         }

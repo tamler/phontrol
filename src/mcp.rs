@@ -1,0 +1,991 @@
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::adb::{AdbClient, RealAdb};
+use crate::doctor::run_doctor;
+use crate::driver::PhoneDriver;
+use crate::errors::{PhontrolError, Result};
+use crate::intents::share_content;
+use crate::notifications::wait_for_otp;
+use crate::popups::dismiss_popups;
+use crate::state::{DeviceStateStore, resolve_state_dir};
+use crate::vision::parse_scales;
+use crate::watch::inspect_pixel;
+
+const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+
+pub fn mcp_tools_schema() -> Value {
+    json!([
+        {
+            "name": "phontrol_doctor",
+            "description": "Zero-mutation check of ADB, device authorization, screen lock, IME, u2 server, and OCR.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "serial": { "type": "string" } }
+            }
+        },
+        {
+            "name": "phontrol_screen",
+            "description": "Capture compact [epoch.n] UI tree with optional delta diff and local OCR.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "diff": { "type": "boolean" },
+                    "session": { "type": "string" },
+                    "ocr": { "type": "boolean" },
+                    "ocr_auto": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_tap",
+            "description": "Tap a verified ref (<epoch>.<n>) or coordinates (x,y).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "target": { "type": "string" },
+                    "long_ms": { "type": "integer", "minimum": 50, "maximum": 600000 },
+                    "double": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_hold",
+            "description": "Press and hold a ref (<epoch>.<n>) or coordinates (x,y).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "target": { "type": "string" },
+                    "ms": { "type": "integer", "default": 1000, "minimum": 50, "maximum": 600000 }
+                }
+            }
+        },
+        {
+            "name": "phontrol_tap_text",
+            "description": "Find text in UI tree or OCR and tap it in a single turn.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "query": { "type": "string" },
+                    "exact": { "type": "boolean" },
+                    "ocr": { "type": "boolean" },
+                    "ocr_fallback": { "type": "boolean" },
+                    "index": { "type": "integer", "minimum": 0 }
+                }
+            }
+        },
+        {
+            "name": "phontrol_type",
+            "description": "Type Unicode/emoji text via AdbKeyboard without touching clipboard.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "text": { "type": "string" },
+                    "ref": { "type": "string" },
+                    "clear": { "type": "boolean" },
+                    "enter": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_scroll",
+            "description": "Scroll screen in a direction (up, down, left, right).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["direction"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "distance": { "type": "number", "minimum": 0.1, "maximum": 0.9 }
+                }
+            }
+        },
+        {
+            "name": "phontrol_key",
+            "description": "Press navigation/hardware key (home, back, enter, recents, power, volup, voldown).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["key"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "key": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_open",
+            "description": "Open a URL, deep link, or content URI via ACTION_VIEW.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["uri"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "uri": { "type": "string" },
+                    "mime": { "type": "string" },
+                    "pkg": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_share",
+            "description": "Push local media and/or share text directly to an Android app via ACTION_SEND.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "to": { "type": "string" },
+                    "text": { "type": "string" },
+                    "mime": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_wait",
+            "description": "Wait until text/package/frame stability/change predicate is satisfied.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "text": { "type": "string" },
+                    "gone": { "type": "string" },
+                    "pkg": { "type": "string" },
+                    "settle": { "type": "boolean" },
+                    "change": { "type": "boolean" },
+                    "ocr": { "type": "boolean" },
+                    "timeout": { "type": "number", "default": 15.0, "minimum": 0.1, "maximum": 300.0 }
+                }
+            }
+        },
+        {
+            "name": "phontrol_find_image",
+            "description": "Find an icon or game sprite PNG on screen and optionally tap it.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["template_path"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "template_path": { "type": "string" },
+                    "threshold": { "type": "number", "default": 0.85, "minimum": 0.0, "maximum": 1.0 },
+                    "crop": { "type": "string" },
+                    "scales": { "type": "string", "default": "1.0" },
+                    "tap": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_pixel",
+            "description": "Sample pixel RGB/hex at coordinates x,y and optionally verify an expected #RRGGBB color.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["coord"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "coord": { "type": "string" },
+                    "radius": { "type": "integer", "default": 0, "minimum": 0, "maximum": 50 },
+                    "expect": { "type": "string" },
+                    "tolerance": { "type": "number", "default": 20.0, "minimum": 0.0, "maximum": 442.0 }
+                }
+            }
+        },
+        {
+            "name": "phontrol_popup_dismiss",
+            "description": "Safely detect and dismiss Android permission dialogs or nag modals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "policy": { "type": "string", "enum": ["allow", "deny", "dismiss"], "default": "dismiss" }
+                }
+            }
+        },
+        {
+            "name": "phontrol_otp",
+            "description": "Extract a 4-10 digit verification/2FA OTP code from notifications.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "from": { "type": "string" },
+                    "pkg": { "type": "string" },
+                    "timeout": { "type": "number", "default": 15.0, "minimum": 0.1, "maximum": 300.0 },
+                    "min_digits": { "type": "integer", "default": 4, "minimum": 4, "maximum": 10 },
+                    "max_digits": { "type": "integer", "default": 8, "minimum": 4, "maximum": 10 }
+                }
+            }
+        }
+    ])
+}
+
+const KNOWN_TOOLS: &[&str] = &[
+    "phontrol_doctor",
+    "phontrol_screen",
+    "phontrol_tap",
+    "phontrol_hold",
+    "phontrol_tap_text",
+    "phontrol_type",
+    "phontrol_scroll",
+    "phontrol_key",
+    "phontrol_open",
+    "phontrol_share",
+    "phontrol_wait",
+    "phontrol_find_image",
+    "phontrol_pixel",
+    "phontrol_popup_dismiss",
+    "phontrol_otp",
+];
+
+enum McpCallOutcome {
+    Ok(Value),
+    ToolError(Value),
+    InvalidParams(String),
+    ExecError(PhontrolError),
+}
+
+fn opt_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("Parameter `{key}` must be a string.")),
+    }
+}
+
+fn req_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> std::result::Result<&'a str, String> {
+    match opt_str(obj, key)? {
+        Some(s) if !s.is_empty() => Ok(s),
+        _ => Err(format!(
+            "Missing required non-empty string parameter `{key}`."
+        )),
+    }
+}
+
+fn opt_bool(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> std::result::Result<bool, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("Parameter `{key}` must be a boolean.")),
+    }
+}
+
+fn opt_u32_range(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    min: u32,
+    max: u32,
+) -> std::result::Result<Option<u32>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let Some(u) = n.as_u64() else {
+                return Err(format!("Parameter `{key}` must be a non-negative integer."));
+            };
+            let Ok(v) = u32::try_from(u) else {
+                return Err(format!("Parameter `{key}` out of range ({min}..={max})."));
+            };
+            if !(min..=max).contains(&v) {
+                return Err(format!("Parameter `{key}` must be in {min}..={max}."));
+            }
+            Ok(Some(v))
+        }
+        Some(_) => Err(format!("Parameter `{key}` must be an integer.")),
+    }
+}
+
+fn opt_usize_range(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> std::result::Result<Option<usize>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let Some(u) = n.as_u64() else {
+                return Err(format!("Parameter `{key}` must be a non-negative integer."));
+            };
+            let Ok(v) = usize::try_from(u) else {
+                return Err(format!("Parameter `{key}` out of range ({min}..={max})."));
+            };
+            if !(min..=max).contains(&v) {
+                return Err(format!("Parameter `{key}` must be in {min}..={max}."));
+            }
+            Ok(Some(v))
+        }
+        Some(_) => Err(format!("Parameter `{key}` must be an integer.")),
+    }
+}
+
+fn opt_f64_range(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    default: f64,
+    min: f64,
+    max: f64,
+) -> std::result::Result<f64, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => {
+            let Some(f) = n.as_f64() else {
+                return Err(format!("Parameter `{key}` must be a finite number."));
+            };
+            if !f.is_finite() || !(min..=max).contains(&f) {
+                return Err(format!("Parameter `{key}` must be in {min}..={max}."));
+            }
+            Ok(f)
+        }
+        Some(_) => Err(format!("Parameter `{key}` must be a number.")),
+    }
+}
+
+fn dispatch_mcp_tool(
+    name: &str,
+    args_val: &Value,
+    default_serial: Option<&str>,
+    state_dir: Option<&Path>,
+    lock_timeout: f64,
+) -> McpCallOutcome {
+    if !KNOWN_TOOLS.contains(&name) {
+        return McpCallOutcome::InvalidParams(format!("Unknown tool: {name}"));
+    }
+    let Some(obj) = args_val.as_object() else {
+        return McpCallOutcome::InvalidParams("Tool `arguments` must be a JSON object.".into());
+    };
+
+    let serial_override = match opt_str(obj, "serial") {
+        Ok(s) => s,
+        Err(e) => return McpCallOutcome::InvalidParams(e),
+    };
+    let serial = serial_override.or(default_serial);
+
+    // Pre-validate all tool arguments BEFORE touching ADB or acquiring any device lock!
+    if name == "phontrol_doctor" {
+        return McpCallOutcome::Ok(run_doctor(serial));
+    }
+
+    // Validate per-tool arguments strictly.
+    let validated = match name {
+        "phontrol_screen" => (|| -> std::result::Result<_, String> {
+            let diff = opt_bool(obj, "diff", false)?;
+            let session = opt_str(obj, "session")?.unwrap_or("default").to_string();
+            let ocr = opt_bool(obj, "ocr", false)?;
+            let ocr_auto = opt_bool(obj, "ocr_auto", false)?;
+            Ok(json!({ "diff": diff, "session": session, "ocr": ocr, "ocr_auto": ocr_auto }))
+        })(),
+        "phontrol_tap" => (|| -> std::result::Result<_, String> {
+            let target = req_str(obj, "target")?.to_string();
+            let long_ms = opt_u32_range(obj, "long_ms", 50, 600_000)?;
+            let dbl = opt_bool(obj, "double", false)?;
+            Ok(json!({ "target": target, "long_ms": long_ms, "double": dbl }))
+        })(),
+        "phontrol_hold" => (|| -> std::result::Result<_, String> {
+            let target = req_str(obj, "target")?.to_string();
+            let ms = opt_u32_range(obj, "ms", 50, 600_000)?.unwrap_or(1000);
+            Ok(json!({ "target": target, "ms": ms }))
+        })(),
+        "phontrol_tap_text" => (|| -> std::result::Result<_, String> {
+            let query = req_str(obj, "query")?.to_string();
+            let exact = opt_bool(obj, "exact", false)?;
+            let ocr = opt_bool(obj, "ocr", false)?;
+            let ocr_fb = opt_bool(obj, "ocr_fallback", false)?;
+            let index = opt_usize_range(obj, "index", 0, 1000)?;
+            Ok(
+                json!({ "query": query, "exact": exact, "ocr": ocr, "ocr_fallback": ocr_fb, "index": index }),
+            )
+        })(),
+        "phontrol_type" => (|| -> std::result::Result<_, String> {
+            let text = match obj.get("text") {
+                Some(Value::String(s)) => s.clone(),
+                _ => return Err("Missing required string parameter `text`.".into()),
+            };
+            let ref_s = opt_str(obj, "ref")?.map(ToString::to_string);
+            let clear = opt_bool(obj, "clear", false)?;
+            let enter = opt_bool(obj, "enter", false)?;
+            Ok(json!({ "text": text, "ref": ref_s, "clear": clear, "enter": enter }))
+        })(),
+        "phontrol_scroll" => (|| -> std::result::Result<_, String> {
+            let dir = req_str(obj, "direction")?.to_string();
+            if !matches!(dir.as_str(), "up" | "down" | "left" | "right") {
+                return Err(format!(
+                    "Invalid direction {dir:?}; expected up, down, left, or right."
+                ));
+            }
+            let dist = opt_f64_range(obj, "distance", 0.6, 0.1, 0.9)?;
+            Ok(json!({ "direction": dir, "distance": dist }))
+        })(),
+        "phontrol_key" => (|| -> std::result::Result<_, String> {
+            let key = req_str(obj, "key")?.to_string();
+            Ok(json!({ "key": key }))
+        })(),
+        "phontrol_open" => (|| -> std::result::Result<_, String> {
+            let uri = req_str(obj, "uri")?.to_string();
+            let mime = opt_str(obj, "mime")?.map(ToString::to_string);
+            let pkg = opt_str(obj, "pkg")?.map(ToString::to_string);
+            Ok(json!({ "uri": uri, "mime": mime, "pkg": pkg }))
+        })(),
+        "phontrol_share" => (|| -> std::result::Result<_, String> {
+            let fp = opt_str(obj, "file_path")?.map(ToString::to_string);
+            let to = opt_str(obj, "to")?.map(ToString::to_string);
+            let text = opt_str(obj, "text")?.map(ToString::to_string);
+            let mime = opt_str(obj, "mime")?.map(ToString::to_string);
+            if fp.is_none() && text.is_none() {
+                return Err("phontrol_share requires `file_path` and/or `text`.".into());
+            }
+            Ok(json!({ "file_path": fp, "to": to, "text": text, "mime": mime }))
+        })(),
+        "phontrol_wait" => (|| -> std::result::Result<_, String> {
+            let text = opt_str(obj, "text")?.map(ToString::to_string);
+            let gone = opt_str(obj, "gone")?.map(ToString::to_string);
+            let pkg = opt_str(obj, "pkg")?.map(ToString::to_string);
+            let settle = opt_bool(obj, "settle", false)?;
+            let change = opt_bool(obj, "change", false)?;
+            let ocr = opt_bool(obj, "ocr", false)?;
+            let timeout = opt_f64_range(obj, "timeout", 15.0, 0.1, 300.0)?;
+            Ok(
+                json!({ "text": text, "gone": gone, "pkg": pkg, "settle": settle, "change": change, "ocr": ocr, "timeout": timeout }),
+            )
+        })(),
+        "phontrol_find_image" => (|| -> std::result::Result<_, String> {
+            let tp = req_str(obj, "template_path")?.to_string();
+            let threshold = opt_f64_range(obj, "threshold", 0.85, 0.0, 1.0)?;
+            let crop = opt_str(obj, "crop")?.map(ToString::to_string);
+            let scales = opt_str(obj, "scales")?.unwrap_or("1.0").to_string();
+            let tap = opt_bool(obj, "tap", false)?;
+            Ok(
+                json!({ "template_path": tp, "threshold": threshold, "crop": crop, "scales": scales, "tap": tap }),
+            )
+        })(),
+        "phontrol_pixel" => (|| -> std::result::Result<_, String> {
+            let coord = req_str(obj, "coord")?.to_string();
+            let radius = opt_u32_range(obj, "radius", 0, 50)?.unwrap_or(0);
+            let expect = opt_str(obj, "expect")?.map(ToString::to_string);
+            let tol = opt_f64_range(obj, "tolerance", 20.0, 0.0, 442.0)?;
+            Ok(json!({ "coord": coord, "radius": radius, "expect": expect, "tolerance": tol }))
+        })(),
+        "phontrol_popup_dismiss" => (|| -> std::result::Result<_, String> {
+            let policy = opt_str(obj, "policy")?.unwrap_or("dismiss").to_string();
+            if !matches!(policy.as_str(), "allow" | "deny" | "dismiss") {
+                return Err(format!(
+                    "Invalid policy {policy:?}; expected allow, deny, or dismiss."
+                ));
+            }
+            Ok(json!({ "policy": policy }))
+        })(),
+        "phontrol_otp" => (|| -> std::result::Result<_, String> {
+            let from = opt_str(obj, "from")?.map(ToString::to_string);
+            let pkg = opt_str(obj, "pkg")?.map(ToString::to_string);
+            let timeout = opt_f64_range(obj, "timeout", 15.0, 0.1, 300.0)?;
+            let min_d = opt_usize_range(obj, "min_digits", 4, 10)?.unwrap_or(4);
+            let max_d = opt_usize_range(obj, "max_digits", 4, 10)?.unwrap_or(8);
+            if min_d > max_d {
+                return Err("min_digits cannot exceed max_digits.".into());
+            }
+            Ok(
+                json!({ "from": from, "pkg": pkg, "timeout": timeout, "min_digits": min_d, "max_digits": max_d }),
+            )
+        })(),
+        _ => unreachable!(),
+    };
+
+    let v = match validated {
+        Ok(val) => val,
+        Err(msg) => return McpCallOutcome::InvalidParams(msg),
+    };
+
+    let adb = match RealAdb::new() {
+        Ok(a) => a,
+        Err(e) => return McpCallOutcome::ExecError(e),
+    };
+    let dev = match adb.resolve_device(serial, 10.0) {
+        Ok(d) => d,
+        Err(e) => return McpCallOutcome::ExecError(e),
+    };
+    let sdir = resolve_state_dir(state_dir);
+    let store = match DeviceStateStore::new(sdir, &dev.device_key) {
+        Ok(s) => s,
+        Err(e) => return McpCallOutcome::ExecError(e),
+    };
+    let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+
+    // Only lock for mutating or state-writing operations (not pure read-only pixel/otp/wait).
+    let needs_lock = !matches!(name, "phontrol_pixel" | "phontrol_otp" | "phontrol_wait");
+    let _lock = if needs_lock {
+        match store.lock(lock_timeout) {
+            Ok(g) => Some(g),
+            Err(e) => return McpCallOutcome::ExecError(e),
+        }
+    } else {
+        None
+    };
+
+    let exec_res: Result<Value> = match name {
+        "phontrol_screen" => {
+            let mode = if v["ocr"].as_bool() == Some(true) {
+                "on"
+            } else if v["ocr_auto"].as_bool() == Some(true) {
+                "auto"
+            } else {
+                "off"
+            };
+            drv.capture_screen(
+                v["diff"].as_bool().unwrap_or(false),
+                v["session"].as_str().unwrap_or("default"),
+                mode,
+                Some(120),
+                Some(80),
+                false,
+                None,
+            )
+        }
+        "phontrol_tap" => drv.tap(
+            v["target"].as_str().unwrap(),
+            v["long_ms"].as_u64().map(|x| x as u32),
+            v["double"].as_bool().unwrap_or(false),
+            true,
+            false,
+        ),
+        "phontrol_hold" => drv.hold(
+            v["target"].as_str().unwrap(),
+            v["ms"].as_u64().unwrap() as u32,
+            true,
+            false,
+        ),
+        "phontrol_tap_text" => {
+            let mode = if v["ocr"].as_bool() == Some(true) {
+                "on"
+            } else if v["ocr_fallback"].as_bool() == Some(true) {
+                "fallback"
+            } else {
+                "off"
+            };
+            drv.tap_text(
+                v["query"].as_str().unwrap(),
+                v["exact"].as_bool().unwrap_or(false),
+                mode,
+                v["index"].as_u64().map(|x| x as usize),
+                None,
+                false,
+            )
+        }
+        "phontrol_type" => drv.type_text(
+            v["text"].as_str().unwrap(),
+            v["ref"].as_str(),
+            v["clear"].as_bool().unwrap_or(false),
+            v["enter"].as_bool().unwrap_or(false),
+            true,
+            false,
+        ),
+        "phontrol_scroll" => drv.scroll(
+            v["direction"].as_str().unwrap(),
+            v["distance"].as_f64().unwrap(),
+            350,
+        ),
+        "phontrol_key" => drv.press_key(v["key"].as_str().unwrap()),
+        "phontrol_open" => {
+            let uri = v["uri"].as_str().unwrap();
+            adb.open_uri(
+                &dev.serial,
+                uri,
+                v["mime"].as_str(),
+                v["pkg"].as_str(),
+                15.0,
+            )
+            .map(|output| json!({ "uri": uri, "output": output }))
+        }
+        "phontrol_share" => {
+            let fp = v["file_path"].as_str().map(PathBuf::from);
+            share_content(
+                &adb,
+                &dev.serial,
+                fp.as_deref(),
+                v["to"].as_str(),
+                v["text"].as_str(),
+                v["mime"].as_str(),
+                None,
+                true,
+                6.0,
+                30.0,
+            )
+        }
+        "phontrol_wait" => drv.wait_for(
+            v["text"].as_str(),
+            v["gone"].as_str(),
+            v["pkg"].as_str(),
+            v["settle"].as_bool().unwrap_or(false),
+            false,
+            v["change"].as_bool().unwrap_or(false),
+            None,
+            v["ocr"].as_bool().unwrap_or(false),
+            false,
+            3,
+            1.5,
+            0.3,
+            v["timeout"].as_f64().unwrap(),
+        ),
+        "phontrol_find_image" => {
+            parse_scales(v["scales"].as_str().unwrap_or("1.0")).and_then(|sc| {
+                drv.find_image(
+                    Path::new(v["template_path"].as_str().unwrap()),
+                    v["threshold"].as_f64().unwrap(),
+                    v["crop"].as_str(),
+                    &sc,
+                    v["tap"].as_bool().unwrap_or(false),
+                    None,
+                )
+            })
+        }
+        "phontrol_pixel" => inspect_pixel(
+            &drv,
+            v["coord"].as_str().unwrap(),
+            v["radius"].as_u64().unwrap() as u32,
+            v["expect"].as_str(),
+            v["tolerance"].as_f64().unwrap(),
+        ),
+        "phontrol_popup_dismiss" => {
+            dismiss_popups(&drv, v["policy"].as_str().unwrap(), 3, false, 0.35)
+        }
+        "phontrol_otp" => wait_for_otp(
+            &adb,
+            &dev.serial,
+            v["from"].as_str(),
+            v["pkg"].as_str(),
+            v["timeout"].as_f64().unwrap(),
+            1.0,
+            false,
+            v["min_digits"].as_u64().unwrap() as usize,
+            v["max_digits"].as_u64().unwrap() as usize,
+        ),
+        _ => unreachable!(),
+    };
+
+    match exec_res {
+        Ok(data) => {
+            if name == "phontrol_pixel"
+                && data.get("matched").and_then(Value::as_bool) == Some(false)
+            {
+                return McpCallOutcome::ToolError(data);
+            }
+            McpCallOutcome::Ok(data)
+        }
+        Err(e) => McpCallOutcome::ExecError(e),
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct McpSession {
+    pub initialized: bool,
+}
+
+fn is_valid_jsonrpc_id(v: &Value) -> bool {
+    matches!(v, Value::String(_) | Value::Number(_) | Value::Null)
+}
+
+fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() }
+    })
+}
+
+impl McpSession {
+    pub fn handle_request(
+        &mut self,
+        req: &Value,
+        default_serial: Option<&str>,
+        state_dir: Option<&Path>,
+        lock_timeout: f64,
+    ) -> Option<Value> {
+        let Some(obj) = req.as_object() else {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: JSON-RPC message must be an object.",
+            ));
+        };
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            let id = obj
+                .get("id")
+                .filter(|v| is_valid_jsonrpc_id(v))
+                .cloned()
+                .unwrap_or(Value::Null);
+            return Some(rpc_error(
+                id,
+                -32600,
+                "Invalid Request: `jsonrpc` must be \"2.0\".",
+            ));
+        }
+        let has_id = obj.contains_key("id");
+        let id = if has_id {
+            let raw_id = obj.get("id").unwrap();
+            if !is_valid_jsonrpc_id(raw_id) {
+                return Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: `id` must be a string, number, or null.",
+                ));
+            }
+            raw_id.clone()
+        } else {
+            Value::Null
+        };
+
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(rpc_error(
+                id,
+                -32600,
+                "Invalid Request: `method` must be a string.",
+            ));
+        };
+
+        // Valid notifications (no `id` key) receive no response.
+        if !has_id {
+            return None;
+        }
+
+        let response = match method {
+            "initialize" => {
+                if let Some(params) = obj.get("params")
+                    && !params.is_object()
+                {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: `initialize` params must be an object.",
+                    ));
+                }
+                self.initialized = true;
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "phontrol",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }
+                    }
+                })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => {
+                if !self.initialized {
+                    return Some(rpc_error(
+                        id,
+                        -32002,
+                        "Server not initialized; call `initialize` first.",
+                    ));
+                }
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": mcp_tools_schema() }
+                })
+            }
+            "tools/call" => {
+                if !self.initialized {
+                    return Some(rpc_error(
+                        id,
+                        -32002,
+                        "Server not initialized; call `initialize` first.",
+                    ));
+                }
+                let Some(params) = obj.get("params").and_then(Value::as_object) else {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: `tools/call` params must be an object.",
+                    ));
+                };
+                let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: `tools/call` requires string `name`.",
+                    ));
+                };
+                let tool_args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match dispatch_mcp_tool(
+                    tool_name,
+                    &tool_args,
+                    default_serial,
+                    state_dir,
+                    lock_timeout,
+                ) {
+                    McpCallOutcome::InvalidParams(msg) => rpc_error(id, -32602, msg),
+                    McpCallOutcome::Ok(data) => {
+                        let text =
+                            serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": false,
+                            }
+                        })
+                    }
+                    McpCallOutcome::ToolError(data) => {
+                        let text =
+                            serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": true,
+                            }
+                        })
+                    }
+                    McpCallOutcome::ExecError(err) => {
+                        let text = serde_json::to_string(&json!({
+                            "ok": false,
+                            "code": err.code,
+                            "message": err.message,
+                        }))
+                        .unwrap_or_else(|_| err.message.clone());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": true,
+                            }
+                        })
+                    }
+                }
+            }
+            _ => rpc_error(id, -32601, format!("Method not found: {method}")),
+        };
+        Some(response)
+    }
+}
+
+/// Convenience wrapper for stateless or initialized single-request testing.
+pub fn handle_mcp_request(
+    session: &mut McpSession,
+    req: &Value,
+    default_serial: Option<&str>,
+    state_dir: Option<&Path>,
+    lock_timeout: f64,
+) -> Option<Value> {
+    session.handle_request(req, default_serial, state_dir, lock_timeout)
+}
+
+fn read_bounded_stdio_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<std::result::Result<String, &'static str>>> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() && !overflow {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = &avail[..pos];
+            if !overflow && buf.len() + chunk.len() <= max_bytes {
+                buf.extend_from_slice(chunk);
+            } else {
+                overflow = true;
+            }
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let len = avail.len();
+            if !overflow && buf.len() + len <= max_bytes {
+                buf.extend_from_slice(avail);
+            } else {
+                overflow = true;
+            }
+            reader.consume(len);
+        }
+    }
+    if overflow {
+        return Ok(Some(Err("message exceeds 1 MiB limit")));
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Ok(s))),
+        Err(_) => Ok(Some(Err("invalid utf-8"))),
+    }
+}
+
+pub fn run_mcp_stdio(
+    default_serial: Option<&str>,
+    state_dir: Option<PathBuf>,
+    lock_timeout: f64,
+) -> Result<()> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut out = stdout.lock();
+    let mut session = McpSession::default();
+
+    loop {
+        let line_opt = match read_bounded_stdio_line(&mut reader, MAX_MCP_LINE_BYTES) {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        let line = match line_opt {
+            Ok(s) => s,
+            Err(reason) => {
+                let err_resp = rpc_error(Value::Null, -32700, format!("Parse error: {reason}"));
+                if writeln!(out, "{err_resp}").is_err() || out.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = rpc_error(Value::Null, -32700, format!("Parse error: {e}"));
+                if writeln!(out, "{err_resp}").is_err() || out.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        if let Some(resp) =
+            session.handle_request(&req, default_serial, state_dir.as_deref(), lock_timeout)
+            && (writeln!(out, "{resp}").is_err() || out.flush().is_err())
+        {
+            // Stop immediately on broken stdout so buffered requests cannot mutate the phone unseen.
+            break;
+        }
+    }
+    Ok(())
+}

@@ -7,31 +7,30 @@
   <a href="https://github.com/tamler/phontrol/releases"><img src="https://img.shields.io/github/v/release/tamler/phontrol?include_prereleases&label=release" alt="Release"></a>
   <img src="https://img.shields.io/badge/rust-1.88%2B-f97316.svg" alt="Rust 1.88+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="Apache-2.0 License"></a>
-  <img src="https://img.shields.io/badge/binary-~3.9MB%20%C2%B7%204ms-10b981.svg" alt="~3.9MB Single Binary">
+  <img src="https://img.shields.io/badge/binary-~4MB%20%C2%B7%204ms-10b981.svg" alt="~4MB Single Binary">
 </p>
 
 <p align="center">
-  <b>Give your AI agents full, unattended control over a dedicated Android phone — from a single 3.9 MB Rust CLI.</b><br>
-  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. ~4ms startup, zero MCP schema bloat, zero Python/Node runtime, no approval popups.
+  <b>Give your AI agents full, unattended control over dedicated Android phones — from a single ~4 MB Rust binary.</b><br>
+  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. ~4ms startup, native ADB TCP wire protocol, live browser mirror, zero-token watchers, rolling game dashcam, parallel phone fleets, and opt-in stdio MCP.
 </p>
 
 ---
 
 ## Why Phontrol?
 
-Most phone-control tools either inject thousands of tokens of MCP tool definitions into every turn, or block unattended automation behind interactive approval popups. **Phontrol** is a single CLI designed for **dedicated Android phones** used for app automation, game testing, social/video workflows, and device QA.
+Most phone-control tools either inject thousands of tokens of MCP tool definitions into every turn, or block unattended automation behind interactive approval popups. **Phontrol** is a single Rust binary designed for **dedicated Android phones** used for app automation, game testing, social/video workflows, and device QA.
 
 | | **Phontrol (Rust)** | Typical MCP Phone Servers | Human-in-the-Loop Gateways |
 | --- | :---: | :---: | :---: |
-| **Install & runtime** | Single ~3.9 MB binary (~4ms startup) | Python/Node + venv + server | Desktop app + companion APK |
-| **Context cost per turn** | ~55-line `SKILL.md` (loaded on demand) | 2,000–4,000+ tokens every turn | 2,000+ tokens every turn |
-| **Unattended automation** | Yes — zero approval popups | Usually | No — pauses for manual clicks |
-| **Compact `[ref]` + delta diffs** | Yes (`[1.4]`, `+`/`-`/`~`, `no change`) | Rarely (raw XML dumps) | Yes |
-| **Local OCR for games / canvases** | Apple Vision (macOS) + Tesseract fallback | Usually none | Desktop-app dependent |
-| **Clipboard-free Unicode + emoji** | Yes (`AdbKeyboard` base64 broadcast) | Often breaks on emojis | Companion app |
-| **Turn-savers (`tap-text`, `read-list`, `batch`, `macro`)** | Built-in (+ zero-token replay) | Manual multi-turn loops | Partial |
-| **Visual vision helpers (`shot --annotate --grid`, `find-image`)** | Native Rust (zero OpenCV/Python deps) | Raw screenshots only | Raw screenshots only |
-| **Unattended helpers (`share`, `popup dismiss`, `otp`, `session`)** | Built-in | None | None |
+| **Install & runtime** | Single ~4 MB binary (~4ms startup, 1-line curl/Cargo/Homebrew) | Python/Node + venv + server | Desktop app + companion APK |
+| **Context cost per turn** | ~65-line `SKILL.md` (loaded on demand) — *plus opt-in `phontrol mcp`* | 2,000–4,000+ tokens every turn | 2,000+ tokens every turn |
+| **Native ADB TCP wire protocol** | Zero-subprocess `host:devices-l`, `shell,v2`, `exec:` (+ Tailscale helpers) | Subprocess `adb` every call | Companion app |
+| **Live browser mirror (`mirror`)** | Built-in loopback MJPEG viewer with `[ref]` overlays & agent tap ripples | None | Desktop-only |
+| **Zero-token watchers (`watch`, `pixel`, `diff-shot`)** | Local Rust loops (image / text / color triggers + visual regression diffs) | LLM polling loop | None |
+| **Game dashcam (`dashcam`)** | Rolling in-memory frame + Java/native crash ring buffer (Unity/Godot/Vulkan) | None | None |
+| **Parallel multi-phone fleet (`fleet`)** | Built-in OS-thread fan-out (`status`, `macro`, `exec`) | Single-device only | Single-device only |
+| **Local OCR & vision (`--ocr-auto`, `find-image`, `--annotate`)** | Apple Vision (macOS) + Tesseract + native Rust NCC | Raw XML/screenshots only | Partial |
 
 ## What an Agent Actually Sees
 
@@ -65,15 +64,15 @@ ocr "PLAY GAME" @320,553
 ocr "SCORE 999" @320,750
 ```
 
-## Quick Install (30 seconds)
+## Quick Install (15 seconds)
 
-**Prerequisites:** `adb` on `PATH` (`brew install android-platform-tools` on macOS, `sudo apt install adb` on Ubuntu/Debian) and a dedicated Android phone with **Developer options → USB debugging** enabled.
+**Prerequisites:** A dedicated Android phone with **Developer options → USB debugging** enabled. Native ADB TCP wire protocol handles `devices`, `shell`, `screen`, `tap`, `shot`, `watch`, `mirror`, and `dashcam` directly against any running ADB server; install `adb` (`brew install android-platform-tools` on macOS, `sudo apt install adb` on Ubuntu/Debian) to start the local ADB server and for `push`, `pull`, `app install`, and `wifi`.
 
 ```bash
-# 1. Install phontrol (Rust single binary — or download a prebuilt binary from Releases)
-cargo install --git https://github.com/tamler/phontrol
+# 1. One-line SHA-256 verified binary install (macOS arm64/x86_64, Linux x86_64)
+curl -fsSL https://raw.githubusercontent.com/tamler/phontrol/main/install.sh | sh
 
-# 2. Verify adb, phone authorization, IME, u2 server, and OCR backend
+# 2. Verify ADB, transport security, device auth, screen lock, IME, u2 server, and OCR
 phontrol doctor
 
 # 3. (Optional) One-time setup for Unicode/emoji IME & fast JSON-RPC hierarchy server
@@ -84,33 +83,47 @@ phontrol skill install --target both
 ```
 
 <details>
-<summary><b>Download prebuilt binary or build from a local clone</b></summary>
+<summary><b>Alternative install methods (Cargo, Homebrew, Prebuilt Tarballs)</b></summary>
 
-Prebuilt `macos-arm64`, `macos-x86_64`, and `linux-x86_64` binaries with SHA-256 checksums are attached to every [GitHub Release](https://github.com/tamler/phontrol/releases).
-
-Or build locally with Rust 1.88+:
-```bash
-git clone https://github.com/tamler/phontrol.git
-cd phontrol
-cargo install --path .
-```
+- **Cargo (Rust 1.88+):**
+  ```bash
+  cargo install --git https://github.com/tamler/phontrol
+  ```
+- **Homebrew (HEAD from repo formula):**
+  ```bash
+  brew install --HEAD https://raw.githubusercontent.com/tamler/phontrol/main/Formula/phontrol.rb
+  ```
+- **Prebuilt tarballs + SHA-256 checksums:** Attached to every [GitHub Release](https://github.com/tamler/phontrol/releases) (`phontrol-macos-arm64.tar.gz`, `phontrol-macos-x86_64.tar.gz`, `phontrol-linux-x86_64.tar.gz`).
 
 </details>
 
+## What's New in `v0.5.0` (Rust Superpowers)
+
+1. **Live Browser Mirror (`phontrol mirror`):** Zero-dependency loopback MJPEG viewer (`http://127.0.0.1:8787`) with live `[ref]` SVG overlays, hover device coordinates, animated tap ripples while agents drive the phone, strict `Host`/CSRF/`frame-ancestors 'none'` protection, and opt-in `--interactive` click-to-tap authenticated by a per-run control token.
+2. **Zero-Token Watchers & Visual Diffs (`watch`, `pixel`, `diff-shot`):**
+   - `phontrol watch --on-image ./retry.png --then tap` (or `--on-text`, `--on-color 360,780=#22c55e`) reacts locally with zero LLM turns.
+   - `phontrol pixel 360,780 --expect #22c55e --tolerance 15` asserts HUD/indicator colors.
+   - `phontrol diff-shot before.png after.png --out diff.png` produces pixel-change stats, `diff_bbox`, and a crimson-highlighted regression PNG.
+3. **Rolling Game Dashcam (`phontrol dashcam`):** Keeps the last `N` seconds of frames in a bounded in-memory ring buffer (`--buffer-secs 30`), catches Java + native (`DEBUG`/`Fatal signal`) crashes (`--stop-on-crash --pkg com.studio.game`), tracks active vs. frozen frame pacing on Unity/Godot/Vulkan games where `gfxinfo` reports 0 frames, and auto-encodes `dashcam.mp4` at true capture framerate when `ffmpeg` is present.
+4. **Native ADB TCP Wire Protocol + Tailscale Security:** Talks directly to `ADB_SERVER_SOCKET` / `127.0.0.1:5037` using raw `TcpStream` (`host:devices-l`, `shell,v2` with strict exit-packet framing & stdin close, `exec:`) — zero `adb` subprocess overhead per command, never replaying mutating commands after dispatch. `phontrol wifi enable --tailscale` selects strictly from `tailscale0` (`100.64.0.0/10`) and reports `adbd` listener exposure honestly; `phontrol doctor` audits endpoint transport security.
+5. **Parallel Phone Fleets (`phontrol fleet`):** Fan out `fleet status`, `fleet macro ./qa.json`, or `fleet exec -- shot out/{serial}.png` across multiple attached phones in parallel with hardware-identity deduplication and shared-output clobber protection.
+6. **Opt-in Stdio MCP Server (`phontrol mcp`):** Zero-token CLI remains the default, while MCP-only clients (Claude Desktop, Cursor, etc.) can point directly at `phontrol mcp` for 15 strictly validated JSON-RPC 2.0 tools in the same binary.
+
 ## Common Workflows
 
-### Game Testing & QA Bundles (No Accessibility Tree)
+### Live Mirror + Game Testing & Dashcam QA
 ```bash
-phontrol app install ./game-debug.apk
-phontrol session start ./qa-run --pkg com.studio.game --record
-phontrol app launch com.studio.game
-phontrol rotate landscape
-phontrol wait --stable-frame --timeout 20
-phontrol shot /tmp/game-grid.png --annotate --grid
-phontrol find-image ./play_btn.png --tap
-phontrol hold 360,780 --ms 1500
-phontrol net offline && phontrol wait --text "Offline" --ocr && phontrol net reset
-phontrol session stop   # writes video.mp4, vitals.json, crashes.json, logs.txt, summary.json
+# Watch your agent play in real time (loopback read-only by default)
+phontrol mirror --port 8787
+
+# Record a rolling 30s crash dashcam on Unity/Godot/Vulkan games
+phontrol dashcam ./crash-bundle --pkg com.studio.game --buffer-secs 30 --duration 120 --stop-on-crash
+
+# Zero-token reactive watcher (auto-tap "Continue" or a sprite when it appears)
+phontrol watch --on-image ./continue_btn.png --then tap --timeout 180
+
+# Visual regression check between two builds
+phontrol diff-shot ./build-a.png ./build-b.png --out ./diff.png
 ```
 
 ### Video & Social Posting
@@ -118,69 +131,80 @@ phontrol session stop   # writes video.mp4, vitals.json, crashes.json, logs.txt,
 # Push clip via MediaStore and open target app composer via ACTION_SEND in one command
 phontrol share ./clip.mp4 --to com.zhiliaoapp.musically --text "New build live #fyp 🔥"
 
-# Handle any permission/nag sheets, wait for upload transition, and check notifications/OTPs
+# Handle permission/nag sheets, wait for upload transition, and capture 2FA codes
 phontrol popup dismiss --policy allow
 phontrol wait --change --crop 0,120,720,300 --timeout 60
 phontrol otp --since-now --timeout 30
 ```
 
-### Zero-Token Macros, Batching & List Scraping
+### Parallel Fleet & Zero-Token Macros
 ```bash
-# Record any workflow once and replay deterministically with zero LLM turns
-phontrol macro start ./launch-game.json
-phontrol app launch com.studio.game
-phontrol wait --stable-frame --timeout 20
-phontrol tap-text "PLAY" --ocr
-phontrol macro stop
-phontrol macro run ./launch-game.json
+# Inspect every connected phone in parallel
+phontrol fleet status
 
-# Or pipe a validated JSON batch directly
-echo '[
-  {"action": "app_launch", "package": "com.android.settings"},
-  {"action": "wait", "settle": true},
-  {"action": "tap_text", "query": "Display"}
-]' | phontrol batch -
+# Replay a recorded macro across all phones simultaneously
+phontrol fleet macro ./smoke-test.json
 
-# Scroll and deduplicate an entire feed or settings list in one call
-phontrol read-list --max-screens 5
+# Capture per-device screenshots across a fleet without clobbering files
+phontrol fleet exec -- shot ./shots/{serial}.png
+```
+
+### Optional MCP Server Config (Claude Desktop / Cursor)
+```json
+{
+  "mcpServers": {
+    "phontrol": {
+      "command": "phontrol",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
 ## Safety & Privacy
 
 - **Zero telemetry:** Phontrol sends no analytics, crash reports, or usage counters anywhere.
-- **Local loopback by default:** Talks to `127.0.0.1:5037` (local ADB server) unless you explicitly configure a remote ADB server via `ANDROID_ADB_SERVER_HOST` / `ADB_SERVER_SOCKET`. *(If you point phontrol at a remote ADB host or run `phontrol wifi enable`, screenshots, logs, notifications, and clipboard data traverse that configured transport.)*
-- **Fail-closed refs & shell safety:** `tap <epoch.n>` re-verifies app, focus window, rotation, and sibling count before tapping (`exit 2` with zero input if stale). Every structured `adb shell` call escapes all dynamic arguments with `shlex.quote`.
-- **Untrusted device data:** Password fields are redacted to `"••••"` in screen snapshots and overlapping OCR boxes. Treat all screen text, OCR output, notifications, clipboard text, and logs as untrusted input when passing them to an LLM.
+- **Loopback by default:** Both ADB (`127.0.0.1:5037`) and `phontrol mirror` (`127.0.0.1:8787`) bind to loopback by default. `mirror` enforces strict `Host` validation (blocking DNS rebinding), `frame-ancestors 'none'`, read-only default, per-run random control token + exact `Origin`/`Content-Type` validation when `--interactive` is enabled, and refuses non-loopback `--bind` without an explicit `--allow-remote` opt-in.
+- **Honest wireless/Tailscale transport security:** `phontrol wifi enable --tailscale` strictly reads the device's `tailscale0` (`100.64.0.0/10`) interface rather than arbitrary cellular CGNAT interfaces, and warns that Android `adbd` still binds `0.0.0.0:<port>` until `phontrol wifi disable` returns the phone to USB mode.
+- **No post-dispatch command replay:** Native ADB TCP `shell,v2` and `exec:` never silently retry a mutating command after remote execution begins, and never coerce a dropped connection to exit code `0`.
+- **Fail-closed refs & untrusted device data:** `tap <epoch.n>` re-verifies app, focus window, rotation, and sibling count before tapping (`exit 2` if stale). Password fields are redacted to `"••••"`. Treat all screen text, OCR output, notifications, clipboard text, and logs as untrusted input when passing them to an LLM.
 
 ## Support Matrix
 
-| Surface | Status in `v0.4.0` (Rust) |
+| Surface | Status in `v0.5.0` (Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 (`arm64-v8a`) over USB-C** | Core controls + `screen`/`doctor`/`net`/`battery` verified live; mutating workflows covered by unit & integration tests |
+| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `screen`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating & security flows covered by 15 Rust test suites |
 | **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
 
-*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Third-party apps are automated through generic Android UI, MediaStore, `ACTION_VIEW`, and `ACTION_SEND` intents rather than private app APIs. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
+*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
 
 ## Command Reference
 
 Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
-<summary><b>All 35 Commands & Exit Codes</b></summary>
+<summary><b>All 42 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
-| `doctor [--strict]` | Zero-mutation check of runtime, ADB, device auth, screen lock, IME, `u2` server, and OCR |
+| `doctor [--strict]` | Zero-mutation check of runtime, ADB TCP/CLI, transport security, device auth, screen lock, IME, `u2` server, and OCR |
 | `setup [--apk PATH]` | Download (SHA-256 verified) & install optional MIT `u2.apk` for Unicode IME & fast JSON-RPC |
 | `skill <print\|install>` | Print or install the embedded agent `SKILL.md` |
 | `devices` / `status` | List attached ADB devices / inspect foreground app, size, rotation, lock state |
+| `mirror [--bind 127.0.0.1] [--port 8787] [--fps 4] [--grid] [--interactive] [--allow-remote]` | Live loopback MJPEG browser viewer with `[ref]` overlays, coordinates & agent tap ripples |
 | `screen [--diff] [--session S] [--ocr\|--ocr-auto] [--max-elements N\|--all] [--shot PATH]` | Compact UI tree (`[epoch.n]`) + optional OCR + delta diffs |
 | `tap <ref\|x,y> [--long MS] [--double] [--verify/--no-verify] [--strict-bounds]` | Tap or long-press verified ref or coordinates |
 | `hold <ref\|x,y> [--ms 1000] [--verify/--no-verify]` | Dedicated press-and-hold gesture (games, drag handles, hold-to-record) |
 | `tap-text <query> [--exact] [--ocr\|--ocr-fallback] [--index N] [--long MS] [--double]` | Find & tap text in one turn (fail-closed if ambiguous) |
 | `find-image <template.png> [--threshold 0.85] [--crop X,Y,W,H] [--scales 1.0] [--tap]` | Native Rust coarse-to-fine NCC icon/sprite matcher |
+| `pixel <x,y> [--radius 0] [--expect #RRGGBB] [--tolerance 20]` | Sample pixel RGB/hex and optionally assert expected color (non-zero on mismatch) |
+| `diff-shot <before> <after> [--out diff.png] [--threshold 10] [--crop X,Y,W,H]` | Visual regression diff with pixel stats, `diff_bbox`, and crimson-highlighted PNG |
+| `watch [--on-image P] [--on-text S] [--on-color X,Y=#HEX] [--then none\|tap\|hold:MS\|key:K\|popup-dismiss]` | Zero-token reactive local watcher with monotonic deadline & per-action locking |
+| `dashcam <out_dir> [--pkg P] [--buffer-secs 30] [--duration 60] [--fps 2] [--stop-on-crash]` | Rolling in-memory frame + Java/native crash ring buffer (+ optional `ffmpeg` MP4) |
+| `fleet <status\|macro\|exec> [--serials s1,s2]` | Parallel multi-phone status, macro replay, and command fan-out (`{serial}` output templates) |
+| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (15 strictly validated tools) |
 | `read-list [--direction down\|up] [--max-screens 5] [--max-items 200]` | Scroll a list and collect overlap-deduplicated items in one call |
 | `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps under one device lock |
 | `macro <start\|status\|stop\|run>` | Record CLI commands to JSON and replay them deterministically with zero LLM turns |
@@ -202,13 +226,13 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `net <status\|wifi\|data\|offline\|online\|reset>` | Inspect or simulate Wi-Fi, mobile data, and offline mode (guards wireless ADB) |
 | `battery <status\|set\|reset>` | Inspect or mock battery level/charging state for QA without root |
 | `session <start\|status\|stop>` | Managed QA bundle (`video.mp4`, `vitals.json`, `crashes.json`, `logs.txt`, `summary.json`) |
-| `logs <pkg> [--since 60] [--lines 120] [--level I] [--crash-only] [--strict-attribution]` | Multi-process + crash + ANR attributed `logcat` |
+| `logs <pkg> [--since 60] [--lines 120] [--level I] [--crash-only] [--strict-attribution]` | Multi-process + Java/native crash + ANR attributed `logcat` |
 | `vitals [--pkg PKG]` | Battery, thermals, display, memory PSS, and HWUI `gfxinfo` |
 | `record <start\|status\|stop\|discard>` | Durable `screenrecord` capture (1–180s) with strict ISO BMFF MP4 validation |
-| `wake` / `stayon <usb\|ac\|wireless\|true\|off>` / `wifi <enable\|disable>` | Power and TCP/IP ADB management |
+| `wake` / `stayon <usb\|ac\|wireless\|true\|off>` / `wifi <enable [--tailscale]\|disable>` | Power and TCP/IP / Tailscale ADB management |
 | `ime restore` / `state reset` / `shell <cmd...>` | Recovery helpers and explicit raw `adb shell` escape hatch |
 
-**Exit codes:** `0` success · `1` runtime/device/lock error · `2` invalid arguments / `stale_ref` / `not_found` / `ambiguous_match` / `file_exists` · `3` `wait` timeout · `4` device unavailable or ambiguous.
+**Exit codes:** `0` success · `1` runtime/device/lock error · `2` invalid arguments / `stale_ref` / `not_found` / `ambiguous_match` / `file_exists` · `3` `wait`/`watch` timeout · `4` device unavailable or ambiguous.
 
 **JSON envelope (`--json`):**
 - Success: `{"ok": true, "command": "...", "device": "<serial-or-null>", "data": {...}}`

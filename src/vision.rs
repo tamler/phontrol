@@ -33,7 +33,17 @@ pub fn parse_crop_rect(spec: &str, img_w: u32, img_h: u32) -> Result<(u32, u32, 
             format!("Crop requires x>=0, y>=0, w>0, h>0; got {spec:?}."),
         ));
     }
-    let (ux, uy, uw, uh) = (x as u32, y as u32, w as u32, h as u32);
+    let (Ok(ux), Ok(uy), Ok(uw), Ok(uh)) = (
+        u32::try_from(x),
+        u32::try_from(y),
+        u32::try_from(w),
+        u32::try_from(h),
+    ) else {
+        return Err(PhontrolError::validation(
+            "invalid_crop",
+            format!("Crop coordinates out of 32-bit range: {spec:?}."),
+        ));
+    };
     if ux >= img_w || uy >= img_h {
         return Err(PhontrolError::validation(
             "invalid_crop",

@@ -516,17 +516,18 @@ impl<'a> PhoneDriver<'a> {
         let xs = x.to_string();
         let ys = y.to_string();
         if let Some(ms) = long_ms {
-            if ms < 50 {
+            if !(50..=600_000).contains(&ms) {
                 return Err(PhontrolError::validation(
                     "invalid_duration",
-                    "--long must be >= 50 ms.",
+                    "--long must be in 50..=600000 ms.",
                 ));
             }
             let mss = ms.to_string();
+            let timeout = ((ms as f64) / 1000.0 + 10.0).clamp(15.0, 620.0);
             self.adb.shell_args(
                 &self.device.serial,
                 &["input", "swipe", &xs, &ys, &xs, &ys, &mss],
-                15.0,
+                timeout,
                 true,
             )?;
         } else if double {
@@ -539,6 +540,12 @@ impl<'a> PhoneDriver<'a> {
             self.adb
                 .shell_args(&self.device.serial, &["input", "tap", &xs, &ys], 10.0, true)?;
         }
+        self.store.record_ui_event(
+            if long_ms.is_some() { "hold" } else { "tap" },
+            x,
+            y,
+            Some(target),
+        );
         Ok(json!({
             "target": target,
             "x": x,
@@ -569,10 +576,10 @@ impl<'a> PhoneDriver<'a> {
     pub fn swipe(&self, start: &str, end: &str, duration_ms: u32) -> Result<Value> {
         let (x1, y1) = parse_coord(start)?;
         let (x2, y2) = parse_coord(end)?;
-        if duration_ms < 10 {
+        if !(10..=600_000).contains(&duration_ms) {
             return Err(PhontrolError::validation(
                 "invalid_duration",
-                "Swipe duration must be >= 10 ms.",
+                "Swipe duration must be in 10..=600000 ms.",
             ));
         }
         let (a, b, c, d, m) = (
@@ -582,12 +589,15 @@ impl<'a> PhoneDriver<'a> {
             y2.to_string(),
             duration_ms.to_string(),
         );
+        let timeout = ((duration_ms as f64) / 1000.0 + 10.0).clamp(15.0, 620.0);
         self.adb.shell_args(
             &self.device.serial,
             &["input", "swipe", &a, &b, &c, &d, &m],
-            15.0,
+            timeout,
             true,
         )?;
+        self.store
+            .record_ui_event("swipe", x1, y1, Some(&format!("{x1},{y1}->{x2},{y2}")));
         Ok(json!({
             "start": [x1, y1],
             "end": [x2, y2],

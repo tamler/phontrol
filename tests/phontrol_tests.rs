@@ -1034,6 +1034,13 @@ fn test_cli_binary_smoke() {
         "battery",
         "session",
         "macro",
+        "mirror",
+        "pixel",
+        "diff-shot",
+        "watch",
+        "dashcam",
+        "fleet",
+        "mcp",
     ] {
         assert!(help_out.contains(cmd), "missing command {cmd} in --help");
     }
@@ -1166,4 +1173,709 @@ fn test_rust_codex_regressions() {
         .unwrap();
     let rs = record_status(&adb_fail, &adb_fail.serial, &st_rec);
     assert_eq!(rs["status"], "unknown_transport_error");
+}
+
+#[test]
+fn test_v050_tailscale_security_and_wifi() {
+    use phontrol::adb::{classify_host_security, decode_shell_v2_stream, is_tailscale_ip};
+    use std::io::Cursor;
+    use std::time::{Duration, Instant};
+
+    assert!(is_tailscale_ip("100.64.0.1"));
+    assert!(is_tailscale_ip("100.100.42.9"));
+    assert!(is_tailscale_ip("100.127.255.254"));
+    assert!(!is_tailscale_ip("100.63.255.255"));
+    assert!(!is_tailscale_ip("100.128.0.1"));
+    assert!(!is_tailscale_ip("192.168.1.50"));
+    assert!(!is_tailscale_ip("127.0.0.1"));
+
+    assert_eq!(classify_host_security("127.0.0.1"), "loopback");
+    assert_eq!(classify_host_security("localhost"), "loopback");
+    assert_eq!(classify_host_security("::1"), "loopback");
+    assert_eq!(classify_host_security("100.88.12.34"), "cgnat_or_tailscale");
+    assert_eq!(classify_host_security("192.168.1.25"), "remote_unencrypted");
+
+    // shell,v2 decoder: valid stdout + stderr + 1-byte exit packet
+    let mut wire = Vec::new();
+    wire.push(1);
+    wire.extend_from_slice(&5u32.to_le_bytes());
+    wire.extend_from_slice(b"hello");
+    wire.push(2);
+    wire.extend_from_slice(&3u32.to_le_bytes());
+    wire.extend_from_slice(b"err");
+    wire.push(3);
+    wire.extend_from_slice(&1u32.to_le_bytes());
+    wire.push(7);
+    let out = decode_shell_v2_stream(
+        &mut Cursor::new(wire),
+        Instant::now() + Duration::from_secs(5),
+        5.0,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.stdout, "hello");
+    assert_eq!(out.stderr, "err");
+    assert_eq!(out.returncode, 7);
+
+    // shell,v2 decoder: premature EOF without exit packet MUST fail (never return exit 0)
+    let mut trunc = Vec::new();
+    trunc.push(1);
+    trunc.extend_from_slice(&2u32.to_le_bytes());
+    trunc.extend_from_slice(b"ok");
+    let err_eof = decode_shell_v2_stream(
+        &mut Cursor::new(trunc),
+        Instant::now() + Duration::from_secs(5),
+        5.0,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err_eof.code, "adb_protocol_error");
+
+    // shell,v2 decoder: 0-byte exit packet MUST fail (never coerce to 0)
+    let mut bad_exit = Vec::new();
+    bad_exit.push(3);
+    bad_exit.extend_from_slice(&0u32.to_le_bytes());
+    let err_exit = decode_shell_v2_stream(
+        &mut Cursor::new(bad_exit),
+        Instant::now() + Duration::from_secs(5),
+        5.0,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err_exit.code, "adb_protocol_error");
+
+    // wifi_enable --tailscale succeeds when tailscale0 has a 100.64/10 address
+    let adb_ts = MockAdb::new().with_hook(|args| {
+        if args.first().map(String::as_str) == Some("connect") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: format!(
+                    "connected to {}\n",
+                    args.get(1).cloned().unwrap_or_default()
+                ),
+                stderr: String::new(),
+            }));
+        }
+        if args.first().map(String::as_str) == Some("shell") {
+            let joined = args.join(" ");
+            if joined.contains("getprop ro.serialno") {
+                return Some(Ok(CmdOutput {
+                    returncode: 0,
+                    stdout: "HWTS\n".into(),
+                    stderr: String::new(),
+                }));
+            }
+            if joined.contains("tailscale0") {
+                return Some(Ok(CmdOutput {
+                    returncode: 0,
+                    stdout: "12: tailscale0    inet 100.99.4.2/32 scope global tailscale0\n".into(),
+                    stderr: String::new(),
+                }));
+            }
+        }
+        None
+    });
+    let dev = ResolvedDevice {
+        serial: adb_ts.serial.clone(),
+        device_key: "hw_ts".into(),
+        hardware_serial: "HWTS".into(),
+        hardware_id_available: true,
+        endpoint: adb_ts.endpoint.clone(),
+    };
+    let res = adb_ts.wifi_enable(&dev, 5555, true).unwrap();
+    assert_eq!(res["wifi_serial"], "100.99.4.2:5555");
+    assert_eq!(res["transport_security"], "tailscale_interface_selected");
+    assert_eq!(res["adbd_listener_exposure"], "0.0.0.0:5555");
+
+    // wifi_enable --tailscale fails closed if tailscale0 is absent (even if cellular/wlan has CGNAT)
+    let adb_lan = MockAdb::new().with_hook(|args| {
+        if args.first().map(String::as_str) == Some("shell")
+            && args.join(" ").contains("tailscale0")
+        {
+            return Some(Ok(CmdOutput {
+                returncode: 1,
+                stdout: String::new(),
+                stderr: "Device \"tailscale0\" does not exist.\n".into(),
+            }));
+        }
+        None
+    });
+    let err = adb_lan.wifi_enable(&dev, 5555, true).unwrap_err();
+    assert_eq!(err.code, "tailscale_ip_not_found");
+}
+
+#[test]
+fn test_v050_pixel_diff_shot_watch_and_dashcam() {
+    use phontrol::dashcam::{DashcamConfig, run_dashcam};
+    use phontrol::watch::{WatchSpec, diff_screenshots, inspect_pixel, run_watch};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Crop overflow (> u32::MAX) must be rejected cleanly
+    assert_eq!(
+        parse_crop_rect("4294967296,0,10,10", 100, 100)
+            .unwrap_err()
+            .code,
+        "invalid_crop"
+    );
+
+    // Build two 100x100 PNGs: before = solid blue (10,20,200), after = blue + 10x10 red patch
+    let img_a = image::RgbImage::from_pixel(100, 100, image::Rgb([10, 20, 200]));
+    let mut img_b = img_a.clone();
+    for y in 30..40 {
+        for x in 40..50 {
+            img_b.put_pixel(x, y, image::Rgb([240, 15, 20]));
+        }
+    }
+    let before_p = tmp.path().join("before.png");
+    let after_p = tmp.path().join("after.png");
+    let diff_p = tmp.path().join("diff.png");
+    img_a.save(&before_p).unwrap();
+    img_b.save(&after_p).unwrap();
+
+    let diff = diff_screenshots(&before_p, &after_p, Some(&diff_p), 10, None).unwrap();
+    assert_eq!(diff["changed_pixels"], 100);
+    assert_eq!(diff["total_pixels"], 10_000);
+    assert_eq!(diff["diff_bbox"], json!([40, 30, 50, 40]));
+    assert!(diff["mean_diff"].as_f64().unwrap() > 0.0);
+    assert!(diff_p.is_file());
+
+    // Subtle 1-channel change (delta=2) must still report non-zero mean_diff (no integer div truncation)
+    let mut img_subtle = img_a.clone();
+    for y in 0..100 {
+        for x in 0..100 {
+            img_subtle.put_pixel(x, y, image::Rgb([12, 20, 200]));
+        }
+    }
+    let subtle_p = tmp.path().join("subtle.png");
+    img_subtle.save(&subtle_p).unwrap();
+    let sdiff = diff_screenshots(&before_p, &subtle_p, None, 1, None).unwrap();
+    assert_eq!(sdiff["changed_pixels"], 10_000);
+    assert!(sdiff["mean_diff"].as_f64().unwrap() > 0.6);
+
+    // Encode after_p bytes for MockAdb screencap
+    let png_bytes = std::fs::read(&after_p).unwrap();
+    let adb = MockAdb::new().with_frames(vec![png_bytes.clone()]);
+    let dev = ResolvedDevice {
+        serial: adb.serial.clone(),
+        device_key: "hw_watch".into(),
+        hardware_serial: "HWW".into(),
+        hardware_id_available: true,
+        endpoint: adb.endpoint.clone(),
+    };
+    let store = DeviceStateStore::new(tmp.path().join("state"), &dev.device_key).unwrap();
+    let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+
+    // Pixel probe match & mismatch
+    let px_ok = inspect_pixel(&drv, "45,35", 1, Some("#f00f14"), 5.0).unwrap();
+    assert_eq!(px_ok["matched"], true);
+    let px_bad = inspect_pixel(&drv, "5,5", 0, Some("#f00f14"), 5.0).unwrap();
+    assert_eq!(px_bad["matched"], false);
+
+    // Watch rejects blank text & infinite tolerance
+    assert_eq!(
+        run_watch(
+            &drv,
+            &WatchSpec {
+                on_image: None,
+                on_text: Some("   ".into()),
+                on_color: None,
+                use_ocr: false,
+                crop: None,
+                scales: "1.0".into(),
+                threshold: 0.85,
+                tolerance: 20.0,
+                then_action: "none".into(),
+                interval: 0.02,
+                cooldown: 0.0,
+                max_triggers: 1,
+                timeout: 1.0,
+            }
+        )
+        .unwrap_err()
+        .code,
+        "invalid_text"
+    );
+    assert_eq!(
+        run_watch(
+            &drv,
+            &WatchSpec {
+                on_image: None,
+                on_text: None,
+                on_color: Some("45,35=#f00f14".into()),
+                use_ocr: false,
+                crop: None,
+                scales: "1.0".into(),
+                threshold: 0.85,
+                tolerance: f64::INFINITY,
+                then_action: "none".into(),
+                interval: 0.02,
+                cooldown: 0.0,
+                max_triggers: 1,
+                timeout: 1.0,
+            }
+        )
+        .unwrap_err()
+        .code,
+        "invalid_tolerance"
+    );
+
+    // Watch color trigger -> tap
+    let wres = run_watch(
+        &drv,
+        &WatchSpec {
+            on_image: None,
+            on_text: None,
+            on_color: Some("45,35=#f00f14".into()),
+            use_ocr: false,
+            crop: None,
+            scales: "1.0".into(),
+            threshold: 0.85,
+            tolerance: 10.0,
+            then_action: "tap".into(),
+            interval: 0.02,
+            cooldown: 0.0,
+            max_triggers: 1,
+            timeout: 3.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(wres["triggers_count"], 1);
+    assert_eq!(wres["triggers"][0]["trigger"], "color");
+    assert!(
+        adb.calls
+            .borrow()
+            .iter()
+            .any(|c| c.iter().any(|a| a.contains("input") && a.contains("tap")))
+    );
+
+    // Watch image trigger
+    let tmpl_p = tmp.path().join("red_patch.png");
+    let patch = image::RgbImage::from_pixel(10, 10, image::Rgb([240, 15, 20]));
+    patch.save(&tmpl_p).unwrap();
+    let wimg = run_watch(
+        &drv,
+        &WatchSpec {
+            on_image: Some(tmpl_p),
+            on_text: None,
+            on_color: None,
+            use_ocr: false,
+            crop: None,
+            scales: "1.0".into(),
+            threshold: 0.9,
+            tolerance: 20.0,
+            then_action: "none".into(),
+            interval: 0.02,
+            cooldown: 0.0,
+            max_triggers: 1,
+            timeout: 3.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(wimg["triggers_count"], 1);
+    assert_eq!(wimg["triggers"][0]["trigger"], "image");
+
+    // Dashcam: --stop-on-crash requires --pkg
+    let dash_out = tmp.path().join("dash_out");
+    assert_eq!(
+        run_dashcam(
+            &drv,
+            &dash_out,
+            &DashcamConfig {
+                pkg: None,
+                buffer_secs: 2.0,
+                duration_secs: 1.0,
+                fps: 5.0,
+                max_dim: 100,
+                quality: 75,
+                stop_on_crash: true,
+            }
+        )
+        .unwrap_err()
+        .code,
+        "missing_pkg"
+    );
+
+    // Dashcam: early crash stop + stale frame cleanup
+    let dash_adb = MockAdb::new().with_frames(vec![png_bytes]).with_hook(|args| {
+        if args.join(" ").contains("logcat") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "12-12 09:00:01.000  1234  1234 E AndroidRuntime: FATAL EXCEPTION: main\n\
+                         12-12 09:00:01.001  1234  1234 E AndroidRuntime: Process: com.demo.game, PID: 1234\n"
+                    .into(),
+                stderr: String::new(),
+            }));
+        }
+        None
+    });
+    let dash_drv = PhoneDriver::new(&dash_adb, dev, store);
+    std::fs::create_dir_all(dash_out.join("frames")).unwrap();
+    std::fs::write(dash_out.join("frames/frame_9999.jpg"), b"stale").unwrap();
+    let dres = run_dashcam(
+        &dash_drv,
+        &dash_out,
+        &DashcamConfig {
+            pkg: Some("com.demo.game".into()),
+            buffer_secs: 2.0,
+            duration_secs: 3.0,
+            fps: 5.0,
+            max_dim: 100,
+            quality: 75,
+            stop_on_crash: true,
+        },
+    )
+    .unwrap();
+    assert!(dres["ring_frames_saved"].as_u64().unwrap() >= 1);
+    assert_eq!(dres["status"], "crash_detected");
+    assert_eq!(dres["stopped_early_on_crash"], true);
+    assert!(!dash_out.join("frames/frame_9999.jpg").exists());
+    assert!(dash_out.join("summary.json").is_file());
+    assert!(dash_out.join("timeline.json").is_file());
+    assert!(dash_out.join("crashes.json").is_file());
+}
+
+#[test]
+fn test_v050_mirror_fleet_and_mcp() {
+    use phontrol::fleet::{resolve_fleet_serials, run_fleet_exec};
+    use phontrol::mcp::{McpSession, handle_mcp_request};
+    use phontrol::mirror::{
+        MirrorConfig, is_loopback_origin, run_mirror_on_listener, run_mirror_server,
+    };
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // 1. Loopback origin strictness (blocks subdomain spoofing)
+    assert!(is_loopback_origin("http://127.0.0.1"));
+    assert!(is_loopback_origin("http://127.0.0.1:8787"));
+    assert!(is_loopback_origin("http://localhost:3000"));
+    assert!(is_loopback_origin("http://[::1]:8787"));
+    assert!(!is_loopback_origin("http://127.0.0.1.evil.com"));
+    assert!(!is_loopback_origin("http://localhost.evil.com:8787"));
+    assert!(!is_loopback_origin("https://evil.example"));
+
+    // 2. Mirror security: refuses non-loopback bind without allow_remote, enforces Host/token/Content-Type/bounds
+    #[derive(Clone)]
+    struct MirrorMockAdb {
+        endpoint: AdbEndpoint,
+        png: Vec<u8>,
+    }
+    impl AdbClient for MirrorMockAdb {
+        fn endpoint(&self) -> &AdbEndpoint {
+            &self.endpoint
+        }
+        fn run(
+            &self,
+            args: &[&str],
+            _serial: Option<&str>,
+            _timeout_sec: f64,
+            _check: bool,
+        ) -> Result<CmdOutput> {
+            let joined = args.join(" ");
+            let stdout = if joined.contains("wm size") {
+                "Physical size: 64x64\n".to_string()
+            } else {
+                String::new()
+            };
+            Ok(CmdOutput {
+                stdout,
+                stderr: String::new(),
+                returncode: 0,
+            })
+        }
+        fn run_bytes(
+            &self,
+            _args: &[&str],
+            _serial: Option<&str>,
+            _timeout_sec: f64,
+        ) -> Result<Vec<u8>> {
+            Ok(self.png.clone())
+        }
+        fn connect_device_tcp(
+            &self,
+            _serial: &str,
+            _port: u16,
+            _timeout_sec: f64,
+        ) -> Result<TcpStream> {
+            Err(PhontrolError::device("mock", "no tcp"))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([30, 60, 90]));
+    let p = tmp.path().join("m.png");
+    img.save(&p).unwrap();
+    let png = std::fs::read(&p).unwrap();
+    let endpoint = AdbEndpoint {
+        host: "127.0.0.1".into(),
+        port: 5037,
+    };
+    let mock = MirrorMockAdb {
+        endpoint: endpoint.clone(),
+        png,
+    };
+    let dev = ResolvedDevice {
+        serial: "SER_MIRROR".into(),
+        device_key: "hw_mirror".into(),
+        hardware_serial: "HWM".into(),
+        hardware_id_available: true,
+        endpoint,
+    };
+    let store = DeviceStateStore::new(tmp.path().join("mstate"), &dev.device_key).unwrap();
+
+    // Refuse non-loopback bind without allow_remote
+    let remote_err = run_mirror_server(
+        mock.clone(),
+        dev.clone(),
+        store.clone(),
+        MirrorConfig {
+            bind: "0.0.0.0".into(),
+            port: 0,
+            fps: 4,
+            max_dim: 128,
+            quality: 75,
+            grid: false,
+            grid_step: 200,
+            interactive: false,
+            allow_remote: false,
+            duration_sec: Some(0.5),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(remote_err.code, "remote_bind_disallowed");
+
+    // Pre-bound listener + readiness channel (zero port-release race!)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let cfg = MirrorConfig {
+        bind: "127.0.0.1".into(),
+        port: 0,
+        fps: 10,
+        max_dim: 128,
+        quality: 75,
+        grid: false,
+        grid_step: 200,
+        interactive: true,
+        allow_remote: false,
+        duration_sec: Some(1.0),
+    };
+    let srv = std::thread::spawn(move || {
+        run_mirror_on_listener(mock, dev, store, cfg, listener, Some(ready_tx))
+    });
+    let (port, token) = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    // Allow first frame capture
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    let http_req = |raw: &str| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // DNS rebinding Host rejected on GET /
+    let rebind = http_req("GET / HTTP/1.1\r\nHost: evil.attacker:8787\r\n\r\n");
+    assert!(rebind.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // Valid Host GET / includes frame-ancestors 'none'
+    let idx = http_req(&format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+    assert!(idx.starts_with("HTTP/1.1 200 OK"));
+    assert!(idx.contains("frame-ancestors 'none'"));
+
+    // Interactive /tap rejects missing token (403)
+    let no_tok = http_req(&format!(
+        "POST /tap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{{\"x\":10,\"y\":20}}"
+    ));
+    assert!(no_tok.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // Interactive /tap rejects wrong Origin port (403)
+    let bad_orig = http_req(&format!(
+        "POST /tap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:9999\r\nX-Phontrol-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{{\"x\":10,\"y\":20}}"
+    ));
+    assert!(bad_orig.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // Interactive /tap rejects wrong Content-Type (415)
+    let bad_ct = http_req(&format!(
+        "POST /tap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Phontrol-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\n{{\"x\":10,\"y\":20}}"
+    ));
+    assert!(bad_ct.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+
+    // Interactive /tap rejects out-of-bounds coords (400)
+    let oob = http_req(&format!(
+        "POST /tap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Phontrol-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{{\"x\":999,\"y\":999}}"
+    ));
+    assert!(oob.starts_with("HTTP/1.1 400 Bad Request"));
+
+    // Interactive /tap succeeds with exact token + Origin + JSON + in-bounds coords (200)
+    let ok_tap = http_req(&format!(
+        "POST /tap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Phontrol-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{{\"x\":10,\"y\":20}}"
+    ));
+    assert!(ok_tap.starts_with("HTTP/1.1 200 OK"));
+
+    let summary = srv.join().unwrap().unwrap();
+    assert!(summary["frames_captured"].as_u64().unwrap() >= 1);
+
+    // 3. Fleet serial resolution, routing-override guard, recursive guard, and shared-output guard
+    let adb_fleet = MockAdb::new().with_hook(|args| {
+        if args.first().map(String::as_str) == Some("devices") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "List of devices attached\nSER123456789           device product:p model:Demo device:d transport_id:1\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        None
+    });
+    let list = resolve_fleet_serials(&adb_fleet, None).unwrap();
+    assert_eq!(list, vec![adb_fleet.serial.clone()]);
+    assert_eq!(
+        resolve_fleet_serials(&adb_fleet, Some("offline-dev"))
+            .unwrap_err()
+            .code,
+        "device_unavailable"
+    );
+    assert_eq!(
+        run_fleet_exec(&list, &["fleet".into(), "status".into()], None, 5.0)
+            .unwrap_err()
+            .code,
+        "recursive_fleet"
+    );
+    assert_eq!(
+        run_fleet_exec(
+            &list,
+            &["wake".into(), "-s".into(), "OTHER".into()],
+            None,
+            5.0
+        )
+        .unwrap_err()
+        .code,
+        "forbidden_fleet_arg"
+    );
+    let two_phones = vec!["SER_A".to_string(), "SER_B".to_string()];
+    assert_eq!(
+        run_fleet_exec(
+            &two_phones,
+            &["shot".into(), "shared.png".into()],
+            None,
+            5.0
+        )
+        .unwrap_err()
+        .code,
+        "shared_output_conflict"
+    );
+
+    // 4. MCP JSON-RPC 2.0 & lifecycle strictness
+    let mut sess = McpSession::default();
+
+    // Non-object / array / missing jsonrpc -> -32600 Invalid Request
+    let arr_err = handle_mcp_request(&mut sess, &json!([]), None, None, 5.0).unwrap();
+    assert_eq!(arr_err["error"]["code"], -32600);
+    let ver_err = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(ver_err["error"]["code"], -32600);
+
+    // tools/list BEFORE initialize -> -32002
+    let pre_init = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(pre_init["error"]["code"], -32002);
+
+    // initialize
+    let init = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "phontrol");
+
+    let ping = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(ping["result"], json!({}));
+
+    let tools = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert!(tools["result"]["tools"].as_array().unwrap().len() >= 15);
+
+    // Unknown tool returns JSON-RPC -32602 BEFORE touching ADB
+    let bad_tool = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(bad_tool["error"]["code"], -32602);
+
+    // Wrong-typed argument (serial=123, policy=42) returns JSON-RPC -32602 BEFORE touching ADB
+    let bad_arg = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "phontrol_popup_dismiss", "arguments": {"policy": 42}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(bad_arg["error"]["code"], -32602);
+
+    let bad_ser = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "phontrol_tap", "arguments": {"target": "10,20", "serial": 123}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(bad_ser["error"]["code"], -32602);
+
+    let unknown = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 7, "method": "nonexistent/method"}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    // Valid notification (no id) returns None
+    assert!(
+        handle_mcp_request(
+            &mut sess,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            None,
+            None,
+            5.0,
+        )
+        .is_none()
+    );
 }
