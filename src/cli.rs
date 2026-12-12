@@ -1,0 +1,2400 @@
+use std::io::Read;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use serde_json::{Value, json};
+
+use crate::adb::{AdbClient, RealAdb, ResolvedDevice};
+use crate::batch::{execute_batch, parse_batch_document};
+use crate::conditions::{battery_reset, battery_set, battery_status, net_set, net_status};
+use crate::diagnostics::{fetch_package_logs, fetch_vitals};
+use crate::doctor::run_doctor;
+use crate::driver::PhoneDriver;
+use crate::errors::{EXIT_ERROR, EXIT_OK, PhontrolError, Result};
+use crate::intents::share_content;
+use crate::macro_rec::{macro_record_step, macro_run, macro_start, macro_status, macro_stop};
+use crate::media::{
+    MAX_RECORD_SECONDS, push_media, record_discard, record_start, record_status, record_stop,
+};
+use crate::notifications::{fetch_notifications, wait_for_otp};
+use crate::ocr::run_ocr_with_backend;
+use crate::popups::dismiss_popups;
+use crate::session::{format_session_summary, session_start, session_status, session_stop};
+use crate::skill::{BUNDLED_SKILL_MD, install_skill};
+use crate::state::{DeviceStateStore, resolve_state_dir};
+use crate::u2::setup_device_helper;
+use crate::vision::parse_scales;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "phontrol",
+    version,
+    about = "Unattended, context-efficient Android phone control CLI for AI agents."
+)]
+pub struct Cli {
+    /// Target Android device serial (or PHONTROL_SERIAL).
+    #[arg(short = 's', long = "serial", global = true)]
+    pub serial: Option<String>,
+
+    /// Emit machine-readable JSON envelopes.
+    #[arg(long = "json", global = true)]
+    pub as_json: bool,
+
+    /// Override per-device state directory.
+    #[arg(long = "state-dir", global = true)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Seconds to wait for per-device lock.
+    #[arg(long = "lock-timeout", default_value_t = 30.0, global = true)]
+    pub lock_timeout: f64,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// List attached ADB devices.
+    Devices,
+    /// Inspect foreground app, display size, rotation, power, and lock state.
+    Status,
+    /// Zero-mutation check of ADB, device auth, screen lock, IME, u2 server, and OCR backend.
+    Doctor {
+        /// Exit non-zero if any check warns (in addition to failures).
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Download (SHA-256 verified) and install the optional MIT u2 helper APK for Unicode/emoji IME and fast JSON-RPC.
+    Setup {
+        /// Use a local u2.apk path instead of downloading.
+        #[arg(long)]
+        apk: Option<PathBuf>,
+    },
+    /// Print or install the bundled agent SKILL.md.
+    Skill {
+        #[command(subcommand)]
+        sub: SkillCmd,
+    },
+    /// Capture compact [epoch.n] UI tree (+ optional OCR and delta diffs).
+    Screen {
+        #[arg(long)]
+        diff: bool,
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        ocr: bool,
+        #[arg(long)]
+        ocr_auto: bool,
+        #[arg(long, default_value_t = 120)]
+        max_elements: usize,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        strict_capture: bool,
+        #[arg(long)]
+        shot: Option<PathBuf>,
+    },
+    /// Tap a verified ref (<epoch>.<n>) or coordinates (x,y).
+    Tap {
+        target: String,
+        #[arg(long = "long")]
+        long_ms: Option<u32>,
+        #[arg(long)]
+        double: bool,
+        #[arg(long = "no-verify")]
+        no_verify: bool,
+        #[arg(long)]
+        strict_bounds: bool,
+    },
+    /// Press and hold a ref (<epoch>.<n>) or coordinates (x,y).
+    Hold {
+        target: String,
+        #[arg(long = "ms", default_value_t = 1000)]
+        duration_ms: u32,
+        #[arg(long = "no-verify")]
+        no_verify: bool,
+        #[arg(long)]
+        strict_bounds: bool,
+    },
+    /// Find text in UI tree (or OCR) and tap it in a single turn.
+    #[command(name = "tap-text")]
+    TapText {
+        query: String,
+        #[arg(long)]
+        exact: bool,
+        #[arg(long)]
+        ocr: bool,
+        #[arg(long)]
+        ocr_fallback: bool,
+        #[arg(long)]
+        index: Option<usize>,
+        #[arg(long = "long")]
+        long_ms: Option<u32>,
+        #[arg(long)]
+        double: bool,
+    },
+    /// Locate an icon or sprite template PNG on the current screen (and optionally tap it).
+    #[command(name = "find-image")]
+    FindImage {
+        template_path: PathBuf,
+        #[arg(long, default_value_t = 0.85)]
+        threshold: f64,
+        #[arg(long)]
+        crop: Option<String>,
+        #[arg(long, default_value = "1.0")]
+        scales: String,
+        #[arg(long)]
+        tap: bool,
+        #[arg(long = "long")]
+        long_ms: Option<u32>,
+    },
+    /// Scroll a list and collect overlap-deduplicated items in one call.
+    #[command(name = "read-list")]
+    ReadList {
+        #[arg(long, default_value = "down", value_parser = ["down", "up"])]
+        direction: String,
+        #[arg(long, default_value_t = 5)]
+        max_screens: usize,
+        #[arg(long, default_value_t = 200)]
+        max_items: usize,
+        #[arg(long, default_value_t = 0.6)]
+        distance: f64,
+    },
+    /// Execute a validated JSON sequence of steps under one device lock.
+    Batch {
+        /// Path to JSON file, or '-' to read from stdin.
+        source: String,
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+    /// Record CLI actions into a JSON macro and replay them with zero LLM turns.
+    Macro {
+        #[command(subcommand)]
+        sub: MacroCmd,
+    },
+    /// Swipe from x1,y1 to x2,y2.
+    Swipe {
+        start: String,
+        end: String,
+        #[arg(long = "ms", default_value_t = 300)]
+        duration_ms: u32,
+    },
+    /// Drag smoothly from x1,y1 to x2,y2.
+    Drag {
+        start: String,
+        end: String,
+        #[arg(long = "ms", default_value_t = 650)]
+        duration_ms: u32,
+    },
+    /// Scroll the screen in a direction.
+    Scroll {
+        #[arg(value_parser = ["up", "down", "left", "right"])]
+        direction: String,
+        #[arg(long, default_value_t = 0.6)]
+        distance: f64,
+        #[arg(long = "ms", default_value_t = 350)]
+        duration_ms: u32,
+    },
+    /// Type full Unicode/emoji text via AdbKeyboard without touching clipboard.
+    Type {
+        text: String,
+        #[arg(long = "ref")]
+        ref_str: Option<String>,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        enter: bool,
+        #[arg(long = "no-verify")]
+        no_verify: bool,
+        #[arg(long)]
+        allow_ascii_fallback: bool,
+    },
+    /// Press a hardware/navigation key (home, back, enter, recents, power, volup, voldown, KEYCODE_*).
+    Key { key_name: String },
+    /// Open a URL, deep link, or content:// URI via ACTION_VIEW.
+    Open {
+        uri: String,
+        #[arg(long)]
+        mime: Option<String>,
+        #[arg(long)]
+        pkg: Option<String>,
+    },
+    /// Push media (if provided) and share file/text directly to an app via ACTION_SEND.
+    Share {
+        file_path: Option<PathBuf>,
+        #[arg(long = "to")]
+        to_pkg: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        mime: Option<String>,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        no_overwrite: bool,
+        #[arg(long, default_value_t = 6.0)]
+        index_timeout: f64,
+    },
+    /// Detect and safely dismiss Android permission dialogs and nag modals.
+    Popup {
+        #[command(subcommand)]
+        sub: PopupCmd,
+    },
+    /// Extract a verification/2FA OTP code from active or incoming notifications.
+    Otp {
+        #[arg(long = "from")]
+        sender_filter: Option<String>,
+        #[arg(long = "pkg")]
+        pkg_filter: Option<String>,
+        #[arg(long, default_value_t = 30.0)]
+        timeout: f64,
+        #[arg(long, default_value_t = 1.0)]
+        interval: f64,
+        #[arg(long)]
+        since_now: bool,
+        #[arg(long, default_value_t = 4)]
+        min_digits: usize,
+        #[arg(long, default_value_t = 8)]
+        max_digits: usize,
+    },
+    /// Wait until device UI or video frame satisfies all given predicates.
+    Wait {
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        gone: Option<String>,
+        #[arg(long)]
+        pkg: Option<String>,
+        #[arg(long)]
+        settle: bool,
+        #[arg(long)]
+        stable_frame: bool,
+        #[arg(long)]
+        change: bool,
+        #[arg(long)]
+        crop: Option<String>,
+        #[arg(long)]
+        ocr: bool,
+        #[arg(long)]
+        allow_blank: bool,
+        #[arg(long, default_value_t = 3)]
+        samples: usize,
+        #[arg(long, default_value_t = 1.5)]
+        threshold: f64,
+        #[arg(long, default_value_t = 0.3)]
+        interval: f64,
+        #[arg(long, default_value_t = 30.0)]
+        timeout: f64,
+    },
+    /// Capture a screenshot with optional Set-of-Mark annotations, coordinate grid, and crop.
+    Shot {
+        out_path: PathBuf,
+        #[arg(long, default_value_t = 1280)]
+        max_dim: u32,
+        #[arg(long, default_value_t = 80)]
+        quality: u8,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        annotate: bool,
+        #[arg(long)]
+        ocr: bool,
+        #[arg(long)]
+        grid: bool,
+        #[arg(long, default_value_t = 200)]
+        grid_step: u32,
+        #[arg(long)]
+        crop: Option<String>,
+    },
+    /// Run local OCR (macOS Vision or Tesseract fallback) on any local PNG/JPG image.
+    Ocr { image_path: PathBuf },
+    /// Push a local file onto the device (use --gallery to index into MediaStore).
+    Push {
+        local_path: PathBuf,
+        remote_path: Option<String>,
+        #[arg(long)]
+        gallery: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long, default_value_t = 5.0)]
+        index_timeout: f64,
+    },
+    /// Pull a file from the device to the local filesystem.
+    Pull {
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    /// App lifecycle management.
+    App {
+        #[command(subcommand)]
+        sub: AppCmd,
+    },
+    /// Read active posted notifications.
+    Notifications {
+        #[arg(long = "max", default_value_t = 30)]
+        max_items: usize,
+        #[arg(long = "pkg")]
+        pkg_filter: Option<String>,
+        #[arg(long)]
+        redact: bool,
+    },
+    /// Explicit opt-in clipboard get/set.
+    Clipboard {
+        #[command(subcommand)]
+        sub: ClipboardCmd,
+    },
+    /// Switch display rotation (auto, portrait, landscape, 0, 90, 180, 270).
+    Rotate { mode: String },
+    /// Switch Android UI night mode (light, dark, auto).
+    Theme {
+        #[arg(value_parser = ["light", "dark", "auto"])]
+        mode: String,
+    },
+    /// Inspect or simulate network conditions (Wi-Fi, mobile data, offline/online).
+    Net {
+        #[command(subcommand)]
+        sub: NetCmd,
+    },
+    /// Inspect or mock Android battery state for QA testing (zero root).
+    Battery {
+        #[command(subcommand)]
+        sub: BatteryCmd,
+    },
+    /// Run QA/game-testing capture sessions (video + vitals + crash/ANR bundle).
+    Session {
+        #[command(subcommand)]
+        sub: SessionCmd,
+    },
+    /// Multi-process + crash + ANR attributed logcat for a package.
+    Logs {
+        package: String,
+        #[arg(long, default_value_t = 60)]
+        since: u64,
+        #[arg(long = "lines", default_value_t = 120)]
+        max_lines: usize,
+        #[arg(long = "level", default_value = "I", value_parser = ["V", "D", "I", "W", "E", "F"])]
+        min_level: String,
+        #[arg(long)]
+        crash_only: bool,
+        #[arg(long)]
+        strict_attribution: bool,
+    },
+    /// Inspect battery, thermals, display, memory PSS, and HWUI gfxinfo.
+    Vitals {
+        #[arg(long)]
+        pkg: Option<String>,
+    },
+    /// Durable screenrecord capture with strict ISO BMFF MP4 validation.
+    Record {
+        #[command(subcommand)]
+        sub: RecordCmd,
+    },
+    /// Wake the device and swipe past lock screen if unlocked.
+    Wake,
+    /// Configure stay_on_while_plugged_in (off, ac, usb, wireless, true).
+    Stayon {
+        #[arg(value_parser = ["off", "ac", "usb", "wireless", "true"])]
+        mode: String,
+    },
+    /// Enable or disable ADB over TCP/IP Wi-Fi.
+    Wifi {
+        #[command(subcommand)]
+        sub: WifiCmd,
+    },
+    /// IME recovery helpers.
+    Ime {
+        #[command(subcommand)]
+        sub: ImeCmd,
+    },
+    /// Per-device ref state helpers.
+    State {
+        #[command(subcommand)]
+        sub: StateCmd,
+    },
+    /// Run an unrestricted raw command via `adb shell` (explicit escape hatch).
+    Shell {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SkillCmd {
+    /// Print bundled SKILL.md to stdout.
+    Print,
+    /// Install bundled SKILL.md into ~/.agents/skills and/or ~/.claude/skills.
+    Install {
+        #[arg(long, default_value = "both", value_parser = ["agents", "claude", "both"])]
+        target: String,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MacroCmd {
+    Start {
+        out_path: PathBuf,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    Status,
+    Stop {
+        #[arg(long)]
+        discard: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        allow_truncated: bool,
+    },
+    Run {
+        path: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PopupCmd {
+    Dismiss {
+        #[arg(long, default_value = "allow", value_parser = ["allow", "deny", "dismiss"])]
+        policy: String,
+        #[arg(long = "max", default_value_t = 3)]
+        max_dialogs: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AppCmd {
+    Install {
+        apk_path: PathBuf,
+        #[arg(long)]
+        no_replace: bool,
+        #[arg(long)]
+        no_grant: bool,
+    },
+    Uninstall {
+        package: String,
+    },
+    Launch {
+        package: String,
+    },
+    Stop {
+        package: String,
+    },
+    Clear {
+        package: String,
+    },
+    List {
+        #[arg(short = '3', long)]
+        third_party: bool,
+    },
+    Current,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ClipboardCmd {
+    Get,
+    Set { text: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetCmd {
+    Status,
+    Wifi {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        #[arg(long)]
+        force: bool,
+    },
+    Data {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    Offline {
+        #[arg(long)]
+        force: bool,
+    },
+    Online,
+    Reset,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BatteryCmd {
+    Status,
+    Set(BatterySetArgs),
+    Reset,
+}
+
+#[derive(Args, Debug)]
+pub struct BatterySetArgs {
+    #[arg(long)]
+    pub level: Option<u8>,
+    #[arg(long, value_parser = ["charging", "discharging", "not-charging", "full"])]
+    pub status: Option<String>,
+    #[arg(long)]
+    pub unplug: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SessionCmd {
+    Start {
+        out_dir: PathBuf,
+        #[arg(long)]
+        pkg: Option<String>,
+        #[arg(long)]
+        record: bool,
+        #[arg(long, default_value_t = MAX_RECORD_SECONDS)]
+        max_seconds: u32,
+        #[arg(long, default_value_t = 4_000_000)]
+        bit_rate: u32,
+        #[arg(long)]
+        size: Option<String>,
+    },
+    Status,
+    Stop {
+        out_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RecordCmd {
+    Start {
+        out_path: PathBuf,
+        #[arg(long, default_value_t = MAX_RECORD_SECONDS)]
+        time_limit: u32,
+        #[arg(long, default_value_t = 4_000_000)]
+        bit_rate: u32,
+        #[arg(long)]
+        size: Option<String>,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    Status,
+    Stop {
+        out_path: Option<PathBuf>,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    Discard,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WifiCmd {
+    Enable {
+        #[arg(long, default_value_t = 5555)]
+        port: u16,
+    },
+    Disable,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ImeCmd {
+    Restore,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StateCmd {
+    Reset,
+}
+
+fn emit_ok(as_json: bool, command: &str, data: Value, text: &str, device: Option<&str>) {
+    if as_json {
+        let payload = json!({
+            "ok": true,
+            "command": command,
+            "device": device,
+            "data": data,
+        });
+        println!("{}", serde_json::to_string(&payload).unwrap());
+    } else if !text.is_empty() {
+        println!("{text}");
+    }
+}
+
+fn emit_err(as_json: bool, command: &str, err: &PhontrolError) -> i32 {
+    if as_json {
+        let mut eobj = serde_json::Map::new();
+        eobj.insert("code".into(), json!(err.code));
+        eobj.insert("message".into(), json!(err.message));
+        if let Some(ref ls) = err.last_state {
+            eobj.insert("last_state".into(), ls.clone());
+        }
+        let mut payload = json!({
+            "ok": false,
+            "command": command,
+            "error": Value::Object(eobj),
+        });
+        if let Some(ref d) = err.data {
+            payload["data"] = d.clone();
+        }
+        println!("{}", serde_json::to_string(&payload).unwrap());
+    } else {
+        eprintln!("error [{}]: {}", err.code, err.message);
+    }
+    err.exit_code
+}
+
+fn make_driver(cli: &Cli, timeout_sec: f64) -> Result<(RealAdb, ResolvedDevice, DeviceStateStore)> {
+    let adb = RealAdb::new()?;
+    let dev = adb.resolve_device(cli.serial.as_deref(), timeout_sec)?;
+    let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+    let store = DeviceStateStore::new(state_dir, &dev.device_key)?;
+    Ok((adb, dev, store))
+}
+
+pub fn run_cli(cli: Cli) -> i32 {
+    let as_json = cli.as_json;
+    let cmd_name = command_label(&cli.command);
+    match dispatch(&cli) {
+        Ok(code) => code,
+        Err(err) => emit_err(as_json, cmd_name, &err),
+    }
+}
+
+fn command_label(cmd: &Commands) -> &'static str {
+    match cmd {
+        Commands::Devices => "devices",
+        Commands::Status => "status",
+        Commands::Doctor { .. } => "doctor",
+        Commands::Setup { .. } => "setup",
+        Commands::Skill { sub } => match sub {
+            SkillCmd::Print => "skill.print",
+            SkillCmd::Install { .. } => "skill.install",
+        },
+        Commands::Screen { .. } => "screen",
+        Commands::Tap { .. } => "tap",
+        Commands::Hold { .. } => "hold",
+        Commands::TapText { .. } => "tap-text",
+        Commands::FindImage { .. } => "find-image",
+        Commands::ReadList { .. } => "read-list",
+        Commands::Batch { .. } => "batch",
+        Commands::Macro { sub } => match sub {
+            MacroCmd::Start { .. } => "macro.start",
+            MacroCmd::Status => "macro.status",
+            MacroCmd::Stop { .. } => "macro.stop",
+            MacroCmd::Run { .. } => "macro.run",
+        },
+        Commands::Swipe { .. } => "swipe",
+        Commands::Drag { .. } => "drag",
+        Commands::Scroll { .. } => "scroll",
+        Commands::Type { .. } => "type",
+        Commands::Key { .. } => "key",
+        Commands::Open { .. } => "open",
+        Commands::Share { .. } => "share",
+        Commands::Popup { .. } => "popup.dismiss",
+        Commands::Otp { .. } => "otp",
+        Commands::Wait { .. } => "wait",
+        Commands::Shot { .. } => "shot",
+        Commands::Ocr { .. } => "ocr",
+        Commands::Push { .. } => "push",
+        Commands::Pull { .. } => "pull",
+        Commands::App { sub } => match sub {
+            AppCmd::Install { .. } => "app.install",
+            AppCmd::Uninstall { .. } => "app.uninstall",
+            AppCmd::Launch { .. } => "app.launch",
+            AppCmd::Stop { .. } => "app.stop",
+            AppCmd::Clear { .. } => "app.clear",
+            AppCmd::List { .. } => "app.list",
+            AppCmd::Current => "app.current",
+        },
+        Commands::Notifications { .. } => "notifications",
+        Commands::Clipboard { sub } => match sub {
+            ClipboardCmd::Get => "clipboard.get",
+            ClipboardCmd::Set { .. } => "clipboard.set",
+        },
+        Commands::Rotate { .. } => "rotate",
+        Commands::Theme { .. } => "theme",
+        Commands::Net { sub } => match sub {
+            NetCmd::Status => "net.status",
+            NetCmd::Wifi { .. } => "net.wifi",
+            NetCmd::Data { .. } => "net.data",
+            NetCmd::Offline { .. } => "net.offline",
+            NetCmd::Online => "net.online",
+            NetCmd::Reset => "net.reset",
+        },
+        Commands::Battery { sub } => match sub {
+            BatteryCmd::Status => "battery.status",
+            BatteryCmd::Set(_) => "battery.set",
+            BatteryCmd::Reset => "battery.reset",
+        },
+        Commands::Session { sub } => match sub {
+            SessionCmd::Start { .. } => "session.start",
+            SessionCmd::Status => "session.status",
+            SessionCmd::Stop { .. } => "session.stop",
+        },
+        Commands::Logs { .. } => "logs",
+        Commands::Vitals { .. } => "vitals",
+        Commands::Record { sub } => match sub {
+            RecordCmd::Start { .. } => "record.start",
+            RecordCmd::Status => "record.status",
+            RecordCmd::Stop { .. } => "record.stop",
+            RecordCmd::Discard => "record.discard",
+        },
+        Commands::Wake => "wake",
+        Commands::Stayon { .. } => "stayon",
+        Commands::Wifi { sub } => match sub {
+            WifiCmd::Enable { .. } => "wifi.enable",
+            WifiCmd::Disable => "wifi.disable",
+        },
+        Commands::Ime { .. } => "ime.restore",
+        Commands::State { .. } => "state.reset",
+        Commands::Shell { .. } => "shell",
+    }
+}
+
+fn dispatch(cli: &Cli) -> Result<i32> {
+    let as_json = cli.as_json;
+    let lock_to = cli.lock_timeout;
+
+    match &cli.command {
+        Commands::Devices => {
+            let adb = RealAdb::new()?;
+            let devs = adb.list_devices(10.0)?;
+            let lines: Vec<String> = devs
+                .iter()
+                .map(|d| {
+                    let m = if d.model.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" model={}", d.model)
+                    };
+                    format!("{}\t{}{m}", d.serial, d.state)
+                })
+                .collect();
+            let text = if lines.is_empty() {
+                "(no devices attached)".to_string()
+            } else {
+                lines.join("\n")
+            };
+            emit_ok(as_json, "devices", json!({ "devices": devs }), &text, None);
+            Ok(EXIT_OK)
+        }
+        Commands::Status => {
+            let (adb, dev, _) = make_driver(cli, 10.0)?;
+            let meta = adb.screen_meta(&dev.serial, 8.0)?;
+            let text = format!(
+                "device={} {}x{} rot={} app={} awake={} locked={}",
+                dev.serial,
+                meta.width,
+                meta.height,
+                meta.rotation,
+                meta.app_pkg,
+                meta.awake,
+                meta.locked
+            );
+            emit_ok(
+                as_json,
+                "status",
+                json!({ "device": dev, "display": meta }),
+                &text,
+                Some(&dev.serial),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::Doctor { strict } => {
+            let report = run_doctor(cli.serial.as_deref());
+            let mut lines = Vec::new();
+            if let Some(arr) = report["checks"].as_array() {
+                for c in arr {
+                    let st = c["status"].as_str().unwrap_or("?").to_uppercase();
+                    lines.push(format!(
+                        "[{st}] {}: {}",
+                        c["name"].as_str().unwrap_or(""),
+                        c["detail"].as_str().unwrap_or("")
+                    ));
+                }
+            }
+            let ok = if *strict {
+                report["strict_healthy"].as_bool().unwrap_or(false)
+            } else {
+                report["healthy"].as_bool().unwrap_or(false)
+            };
+            emit_ok(as_json, "doctor", report, &lines.join("\n"), None);
+            Ok(if ok { EXIT_OK } else { EXIT_ERROR })
+        }
+        Commands::Setup { apk } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let _g = store.lock(lock_to)?;
+            let res = setup_device_helper(&adb, &dev.serial, apk.as_deref())?;
+            let text = format!(
+                "setup ok apk={} u2_server={} ime={}",
+                res["remote_apk"].as_str().unwrap_or(""),
+                res["u2_server_running"],
+                res["ime_id"].as_str().unwrap_or("")
+            );
+            emit_ok(as_json, "setup", res, &text, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Skill { sub } => match sub {
+            SkillCmd::Print => {
+                if as_json {
+                    emit_ok(
+                        as_json,
+                        "skill.print",
+                        json!({ "content": BUNDLED_SKILL_MD }),
+                        "",
+                        None,
+                    );
+                } else {
+                    print!("{BUNDLED_SKILL_MD}");
+                }
+                Ok(EXIT_OK)
+            }
+            SkillCmd::Install { target, force } => {
+                let res = install_skill(target, *force, None)?;
+                let paths: Vec<&str> = res["installed"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                emit_ok(
+                    as_json,
+                    "skill.install",
+                    res.clone(),
+                    &format!("installed SKILL.md -> {}", paths.join(", ")),
+                    None,
+                );
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Screen {
+            diff,
+            session,
+            ocr,
+            ocr_auto,
+            max_elements,
+            all,
+            strict_capture,
+            shot,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let ocr_mode = if *ocr {
+                "on"
+            } else if *ocr_auto {
+                "auto"
+            } else {
+                "off"
+            };
+            let res = drv.capture_screen(
+                *diff,
+                session,
+                ocr_mode,
+                if *all { None } else { Some(*max_elements) },
+                Some(80),
+                *strict_capture,
+                shot.as_deref(),
+            )?;
+            let rendered = res["rendered"].as_str().unwrap_or("").to_string();
+            emit_ok(as_json, "screen", res, &rendered, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Tap {
+            target,
+            long_ms,
+            double,
+            no_verify,
+            strict_bounds,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.tap(target, *long_ms, *double, !no_verify, *strict_bounds)?;
+            let mut step = json!({ "action": "tap", "target": target });
+            if let Some(ms) = long_ms {
+                step["long_ms"] = json!(ms);
+            }
+            if *double {
+                step["double"] = json!(true);
+            }
+            if *no_verify {
+                step["verify"] = json!(false);
+            }
+            if *strict_bounds {
+                step["strict_bounds"] = json!(true);
+            }
+            macro_record_step(&store, step)?;
+            let msg = format!("tapped {target} @{},{}", res["x"], res["y"]);
+            emit_ok(as_json, "tap", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Hold {
+            target,
+            duration_ms,
+            no_verify,
+            strict_bounds,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.hold(target, *duration_ms, !no_verify, *strict_bounds)?;
+            let mut step = json!({ "action": "hold", "target": target, "ms": duration_ms });
+            if *no_verify {
+                step["verify"] = json!(false);
+            }
+            if *strict_bounds {
+                step["strict_bounds"] = json!(true);
+            }
+            macro_record_step(&store, step)?;
+            let msg = format!("held {target} @{},{} ({duration_ms}ms)", res["x"], res["y"]);
+            emit_ok(as_json, "hold", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::TapText {
+            query,
+            exact,
+            ocr,
+            ocr_fallback,
+            index,
+            long_ms,
+            double,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let ocr_mode = if *ocr {
+                "on"
+            } else if *ocr_fallback {
+                "fallback"
+            } else {
+                "off"
+            };
+            let _g = store.lock(lock_to)?;
+            let res = drv.tap_text(query, *exact, ocr_mode, *index, *long_ms, *double)?;
+            let mut step = json!({ "action": "tap_text", "query": query });
+            if *exact {
+                step["exact"] = json!(true);
+            }
+            if *ocr {
+                step["ocr"] = json!(true);
+            }
+            if *ocr_fallback {
+                step["ocr_fallback"] = json!(true);
+            }
+            if let Some(i) = index {
+                step["index"] = json!(i);
+            }
+            if let Some(ms) = long_ms {
+                step["long_ms"] = json!(ms);
+            }
+            if *double {
+                step["double"] = json!(true);
+            }
+            macro_record_step(&store, step)?;
+            let msg = format!(
+                "tapped ({}) {:?} @{},{}",
+                res["source"].as_str().unwrap_or(""),
+                res["matched_label"].as_str().unwrap_or(""),
+                res["x"],
+                res["y"]
+            );
+            emit_ok(as_json, "tap-text", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::FindImage {
+            template_path,
+            threshold,
+            crop,
+            scales,
+            tap,
+            long_ms,
+        } => {
+            let parsed_scales = parse_scales(scales)?;
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.find_image(
+                template_path,
+                *threshold,
+                crop.as_deref(),
+                &parsed_scales,
+                *tap,
+                *long_ms,
+            )?;
+            let abs_tpl = template_path
+                .canonicalize()
+                .unwrap_or_else(|_| template_path.clone());
+            let mut step = json!({
+                "action": "find_image",
+                "template": abs_tpl.to_string_lossy(),
+                "threshold": threshold,
+            });
+            if let Some(c) = crop {
+                step["crop"] = json!(c);
+            }
+            if scales != "1.0" {
+                step["scales"] = json!(scales);
+            }
+            if *tap {
+                step["tap"] = json!(true);
+            }
+            if let Some(ms) = long_ms {
+                step["long_ms"] = json!(ms);
+            }
+            macro_record_step(&store, step)?;
+
+            if res["found"].as_bool() != Some(true) {
+                let name = template_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("template");
+                return Err(PhontrolError::new(
+                    "image_not_found",
+                    format!(
+                        "Template {name} not found (best score={} < {threshold}).",
+                        res["score"]
+                    ),
+                )
+                .with_data(res));
+            }
+            let name = template_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("template");
+            let tapped_note = if res["tapped"].as_bool() == Some(true) {
+                " (tapped)"
+            } else {
+                ""
+            };
+            let msg = format!(
+                "found {name} score={} @{},{}{tapped_note}",
+                res["score"], res["center"][0], res["center"][1]
+            );
+            emit_ok(as_json, "find-image", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::ReadList {
+            direction,
+            max_screens,
+            max_items,
+            distance,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.read_list(direction, *max_screens, *max_items, *distance)?;
+            let mut lines = vec![format!(
+                "read-list count={} screens={} stop={}",
+                res["count"],
+                res["screens_read"],
+                res["stop_reason"].as_str().unwrap_or("")
+            )];
+            if let Some(items) = res["items"].as_array() {
+                for it in items {
+                    lines.push(format!(
+                        "{} {:?} @{},{}",
+                        it["role"].as_str().unwrap_or(""),
+                        it["label"].as_str().unwrap_or(""),
+                        it["x"],
+                        it["y"]
+                    ));
+                }
+            }
+            emit_ok(
+                as_json,
+                "read-list",
+                res,
+                &lines.join("\n"),
+                Some(&dev.serial),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::Batch {
+            source,
+            continue_on_error,
+        } => {
+            let raw = if source == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s).map_err(|e| {
+                    PhontrolError::new("io_error", format!("Failed reading stdin: {e}"))
+                })?;
+                s
+            } else {
+                std::fs::read_to_string(source).map_err(|e| {
+                    PhontrolError::validation(
+                        "file_not_found",
+                        format!("Failed to read batch file {source:?}: {e}"),
+                    )
+                })?
+            };
+            let steps = parse_batch_document(&raw)?;
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let (report, exit_code) = execute_batch(&drv, &steps, *continue_on_error);
+            if exit_code != 0 {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "ok": false,
+                            "command": "batch",
+                            "device": dev.serial,
+                            "data": report,
+                            "error": {
+                                "code": "batch_failed",
+                                "message": format!("Batch had {} failed step(s) out of {}.", report["failed"], report["executed"]),
+                            },
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    eprintln!(
+                        "batch failed ({}/{} steps failed)",
+                        report["failed"], report["executed"]
+                    );
+                }
+                return Ok(exit_code);
+            }
+            let msg = format!(
+                "batch ok ({}/{} steps)",
+                report["executed"], report["total"]
+            );
+            emit_ok(as_json, "batch", report, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Macro { sub } => match sub {
+            MacroCmd::Start {
+                out_path,
+                overwrite,
+            } => {
+                let (_, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = macro_start(&store, out_path, *overwrite)?;
+                let msg = format!(
+                    "recording macro -> {}",
+                    res["output_path"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "macro.start", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            MacroCmd::Status => {
+                let (_, dev, store) = make_driver(cli, 10.0)?;
+                let res = macro_status(&store);
+                let msg = if res["active"].as_bool() == Some(true) {
+                    format!(
+                        "recording -> {} ({} steps)",
+                        res["output_path"].as_str().unwrap_or(""),
+                        res["step_count"]
+                    )
+                } else {
+                    "inactive".to_string()
+                };
+                emit_ok(as_json, "macro.status", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            MacroCmd::Stop {
+                discard,
+                overwrite,
+                allow_truncated,
+            } => {
+                let (_, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = macro_stop(&store, *discard, *overwrite, *allow_truncated)?;
+                let msg = if *discard {
+                    format!("discarded macro ({} steps)", res["step_count"])
+                } else {
+                    format!(
+                        "saved macro {} ({} steps)",
+                        res["output_path"].as_str().unwrap_or(""),
+                        res["step_count"]
+                    )
+                };
+                emit_ok(as_json, "macro.stop", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            MacroCmd::Run {
+                path,
+                dry_run,
+                continue_on_error,
+            } => {
+                if *dry_run {
+                    let (report, _) = macro_run(None, path, true, false)?;
+                    let msg = format!(
+                        "dry-run ok: {} steps in {}",
+                        report["step_count"],
+                        report["path"].as_str().unwrap_or("")
+                    );
+                    emit_ok(as_json, "macro.run", report, &msg, None);
+                    return Ok(EXIT_OK);
+                }
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let (report, code) = macro_run(Some(&drv), path, false, *continue_on_error)?;
+                if code != 0 {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&json!({
+                                "ok": false,
+                                "command": "macro.run",
+                                "device": dev.serial,
+                                "data": report,
+                                "error": {
+                                    "code": "macro_failed",
+                                    "message": format!("Macro had {} failed step(s) out of {}.", report["failed"], report["executed"]),
+                                },
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        eprintln!(
+                            "macro failed ({}/{} steps failed)",
+                            report["failed"], report["executed"]
+                        );
+                    }
+                    return Ok(code);
+                }
+                let msg = format!(
+                    "macro ok ({}/{} steps)",
+                    report["executed"], report["total"]
+                );
+                emit_ok(as_json, "macro.run", report, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Swipe {
+            start,
+            end,
+            duration_ms,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.swipe(start, end, *duration_ms)?;
+            macro_record_step(
+                &store,
+                json!({ "action": "swipe", "start": start, "end": end, "ms": duration_ms }),
+            )?;
+            emit_ok(
+                as_json,
+                "swipe",
+                res,
+                &format!("swiped {start} -> {end} ({duration_ms}ms)"),
+                Some(&dev.serial),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::Drag {
+            start,
+            end,
+            duration_ms,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.swipe(start, end, *duration_ms)?;
+            macro_record_step(
+                &store,
+                json!({ "action": "drag", "start": start, "end": end, "ms": duration_ms }),
+            )?;
+            emit_ok(
+                as_json,
+                "drag",
+                res,
+                &format!("dragged {start} -> {end} ({duration_ms}ms)"),
+                Some(&dev.serial),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::Scroll {
+            direction,
+            distance,
+            duration_ms,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.scroll(direction, *distance, *duration_ms)?;
+            macro_record_step(
+                &store,
+                json!({ "action": "scroll", "direction": direction, "distance": distance, "ms": duration_ms }),
+            )?;
+            emit_ok(
+                as_json,
+                "scroll",
+                res,
+                &format!("scrolled {direction}"),
+                Some(&dev.serial),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::Type {
+            text,
+            ref_str,
+            clear,
+            enter,
+            no_verify,
+            allow_ascii_fallback,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.type_text(
+                text,
+                ref_str.as_deref(),
+                *clear,
+                *enter,
+                !no_verify,
+                *allow_ascii_fallback,
+            )?;
+            let mut step = json!({ "action": "type", "text": text });
+            if let Some(r) = ref_str {
+                step["ref"] = json!(r);
+            }
+            if *clear {
+                step["clear"] = json!(true);
+            }
+            if *enter {
+                step["enter"] = json!(true);
+            }
+            if *no_verify {
+                step["verify"] = json!(false);
+            }
+            if *allow_ascii_fallback {
+                step["allow_ascii_fallback"] = json!(true);
+            }
+            macro_record_step(&store, step)?;
+            let msg = format!(
+                "typed {} chars ({})",
+                res["chars"],
+                res["method"].as_str().unwrap_or("")
+            );
+            emit_ok(as_json, "type", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Key { key_name } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.press_key(key_name)?;
+            macro_record_step(&store, json!({ "action": "key", "key": key_name }))?;
+            let msg = format!("pressed {}", res["keycode"].as_str().unwrap_or(""));
+            emit_ok(as_json, "key", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Open { uri, mime, pkg } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let _g = store.lock(lock_to)?;
+            let out = adb.open_uri(&dev.serial, uri, mime.as_deref(), pkg.as_deref(), 15.0)?;
+            let mut step = json!({ "action": "open", "uri": uri });
+            if let Some(m) = mime {
+                step["mime"] = json!(m);
+            }
+            if let Some(p) = pkg {
+                step["pkg"] = json!(p);
+            }
+            macro_record_step(&store, step)?;
+            emit_ok(
+                as_json,
+                "open",
+                json!({ "uri": uri, "mime": mime, "pkg": pkg, "output": out }),
+                &format!("opened {uri}"),
+                Some(&dev.serial),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::Share {
+            file_path,
+            to_pkg,
+            text,
+            mime,
+            remote,
+            no_overwrite,
+            index_timeout,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let _g = store.lock(lock_to)?;
+            let res = share_content(
+                &adb,
+                &dev.serial,
+                file_path.as_deref(),
+                text.as_deref(),
+                to_pkg.as_deref(),
+                mime.as_deref(),
+                remote.as_deref(),
+                !no_overwrite,
+                *index_timeout,
+                15.0,
+            )?;
+            let mut step = json!({ "action": "share" });
+            if let Some(fp) = file_path {
+                let abs = fp.canonicalize().unwrap_or_else(|_| fp.clone());
+                step["file"] = json!(abs.to_string_lossy());
+            }
+            if let Some(t) = text {
+                step["text"] = json!(t);
+            }
+            if let Some(p) = to_pkg {
+                step["to"] = json!(p);
+            }
+            if let Some(m) = mime {
+                step["mime"] = json!(m);
+            }
+            if let Some(r) = remote {
+                step["remote"] = json!(r);
+            }
+            if *no_overwrite {
+                step["overwrite"] = json!(false);
+            }
+            macro_record_step(&store, step)?;
+            let to_note = to_pkg
+                .as_ref()
+                .map(|p| format!(" to {p}"))
+                .unwrap_or_default();
+            let uri_note = res["media_uri"]
+                .as_str()
+                .map(|u| format!(" ({u})"))
+                .unwrap_or_default();
+            let msg = format!(
+                "shared {}{to_note}{uri_note}",
+                res["mime"].as_str().unwrap_or("")
+            );
+            emit_ok(as_json, "share", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Popup { sub } => match sub {
+            PopupCmd::Dismiss {
+                policy,
+                max_dialogs,
+                dry_run,
+            } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = dismiss_popups(&drv, policy, *max_dialogs, *dry_run, 0.45)?;
+                if !dry_run {
+                    macro_record_step(
+                        &store,
+                        json!({ "action": "popup_dismiss", "policy": policy, "max": max_dialogs }),
+                    )?;
+                }
+                let cnt = res["dismissed_count"].as_u64().unwrap_or(0);
+                let msg = if cnt == 0 {
+                    "no matching popup".to_string()
+                } else {
+                    let parts: Vec<String> = res["actions"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|a| {
+                                    format!(
+                                        "{:?} ({}) @{},{}",
+                                        a["label"].as_str().unwrap_or(""),
+                                        a["reason"].as_str().unwrap_or(""),
+                                        a["x"],
+                                        a["y"]
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let pref = if *dry_run {
+                        "would dismiss"
+                    } else {
+                        "dismissed"
+                    };
+                    format!("{pref} {cnt}: {}", parts.join("; "))
+                };
+                emit_ok(as_json, "popup.dismiss", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Otp {
+            sender_filter,
+            pkg_filter,
+            timeout,
+            interval,
+            since_now,
+            min_digits,
+            max_digits,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let _g = store.lock(lock_to)?;
+            let res = wait_for_otp(
+                &adb,
+                &dev.serial,
+                sender_filter.as_deref(),
+                pkg_filter.as_deref(),
+                *timeout,
+                *interval,
+                *since_now,
+                *min_digits,
+                *max_digits,
+            )?;
+            let code = res["code"].as_str().unwrap_or("").to_string();
+            emit_ok(as_json, "otp", res, &code, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Wait {
+            text,
+            gone,
+            pkg,
+            settle,
+            stable_frame,
+            change,
+            crop,
+            ocr,
+            allow_blank,
+            samples,
+            threshold,
+            interval,
+            timeout,
+        } => {
+            let (adb, dev, store) = make_driver(cli, timeout.min(10.0))?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to.min(*timeout))?;
+            let res = drv.wait_for(
+                text.as_deref(),
+                gone.as_deref(),
+                pkg.as_deref(),
+                *settle,
+                *stable_frame,
+                *change,
+                crop.as_deref(),
+                *ocr,
+                *allow_blank,
+                *samples,
+                *threshold,
+                *interval,
+                *timeout,
+            )?;
+            let mut step = json!({
+                "action": "wait",
+                "timeout": timeout,
+                "samples": samples,
+                "threshold": threshold,
+                "interval": interval,
+            });
+            if let Some(t) = text {
+                step["text"] = json!(t);
+            }
+            if let Some(g) = gone {
+                step["gone"] = json!(g);
+            }
+            if let Some(p) = pkg {
+                step["pkg"] = json!(p);
+            }
+            if *settle {
+                step["settle"] = json!(true);
+            }
+            if *stable_frame {
+                step["stable_frame"] = json!(true);
+            }
+            if *change {
+                step["change"] = json!(true);
+            }
+            if let Some(c) = crop {
+                step["crop"] = json!(c);
+            }
+            if *ocr {
+                step["ocr"] = json!(true);
+            }
+            if *allow_blank {
+                step["allow_blank"] = json!(true);
+            }
+            macro_record_step(&store, step)?;
+            let msg = format!(
+                "matched in {}s (app={})",
+                res["elapsed_sec"],
+                res["app_pkg"].as_str().unwrap_or("")
+            );
+            emit_ok(as_json, "wait", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Shot {
+            out_path,
+            max_dim,
+            quality,
+            raw,
+            annotate,
+            ocr,
+            grid,
+            grid_step,
+            crop,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.capture_shot(
+                out_path,
+                *max_dim,
+                *quality,
+                *raw,
+                *annotate,
+                *ocr,
+                *grid,
+                *grid_step,
+                crop.as_deref(),
+            )?;
+            let blank_note = if res.is_blank_frame {
+                " blank_frame=true"
+            } else {
+                ""
+            };
+            let ann_note = res
+                .annotations
+                .as_ref()
+                .map(|a| format!(" annotations={}", a.len()))
+                .unwrap_or_default();
+            let grid_note = if res.grid { " grid=true" } else { "" };
+            let msg = format!(
+                "saved {} device_size={}x{} image_size={}x{} scale={:.4}{}{}{}",
+                res.path.display(),
+                res.device_width,
+                res.device_height,
+                res.image_width,
+                res.image_height,
+                res.scale,
+                ann_note,
+                grid_note,
+                blank_note
+            );
+            emit_ok(as_json, "shot", res.to_json(), &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Ocr { image_path } => {
+            let (boxes, backend) = run_ocr_with_backend(image_path, 15.0)?;
+            let data = json!({
+                "image": image_path.to_string_lossy(),
+                "backend": backend,
+                "count": boxes.len(),
+                "boxes": boxes.iter().map(|b| b.to_json()).collect::<Vec<_>>(),
+            });
+            let text = if boxes.is_empty() {
+                "(no text detected)".to_string()
+            } else {
+                boxes
+                    .iter()
+                    .map(|b| {
+                        let qt = serde_json::to_string(&b.text)
+                            .unwrap_or_else(|_| format!("{:?}", b.text));
+                        format!("ocr {qt} @{},{}", b.cx, b.cy)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            emit_ok(as_json, "ocr", data, &text, None);
+            Ok(EXIT_OK)
+        }
+        Commands::Push {
+            local_path,
+            remote_path,
+            gallery,
+            overwrite,
+            index_timeout,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let _g = store.lock(lock_to)?;
+            let res = push_media(
+                &adb,
+                &dev.serial,
+                local_path,
+                remote_path.as_deref(),
+                *gallery,
+                *overwrite,
+                *index_timeout,
+            )?;
+            let uri_note = res["media_uri"]
+                .as_str()
+                .map(|u| format!(" media_uri={u}"))
+                .unwrap_or_default();
+            let msg = format!(
+                "pushed {} -> {} ({} bytes){uri_note}",
+                res["local_path"].as_str().unwrap_or(""),
+                res["remote_path"].as_str().unwrap_or(""),
+                res["bytes"]
+            );
+            emit_ok(as_json, "push", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Pull {
+            remote_path,
+            local_path,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let _g = store.lock(lock_to)?;
+            adb.pull_file(&dev.serial, remote_path, local_path, 60.0)?;
+            let bytes = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+            let msg = format!(
+                "pulled {remote_path} -> {} ({bytes} bytes)",
+                local_path.display()
+            );
+            emit_ok(
+                as_json,
+                "pull",
+                json!({ "remote_path": remote_path, "local_path": local_path.to_string_lossy(), "bytes": bytes }),
+                &msg,
+                Some(&dev.serial),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::App { sub } => match sub {
+            AppCmd::Install {
+                apk_path,
+                no_replace,
+                no_grant,
+            } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = drv.app_install(apk_path, !no_replace, !no_grant)?;
+                let msg = format!(
+                    "installed {}: {}",
+                    apk_path.display(),
+                    res["output"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "app.install", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            AppCmd::Uninstall { package } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = drv.app_uninstall(package)?;
+                let msg = format!(
+                    "uninstalled {package}: {}",
+                    res["output"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "app.uninstall", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            AppCmd::Launch { package } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = drv.app_launch(package)?;
+                macro_record_step(
+                    &store,
+                    json!({ "action": "app_launch", "package": package }),
+                )?;
+                emit_ok(
+                    as_json,
+                    "app.launch",
+                    res,
+                    &format!("launched {package}"),
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Stop { package } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = drv.app_stop(package)?;
+                macro_record_step(&store, json!({ "action": "app_stop", "package": package }))?;
+                emit_ok(
+                    as_json,
+                    "app.stop",
+                    res,
+                    &format!("stopped {package}"),
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Clear { package } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = drv.app_clear(package)?;
+                let msg = format!(
+                    "cleared {package}: {}",
+                    res["output"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "app.clear", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            AppCmd::List { third_party } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store);
+                let pkgs = drv.app_list(*third_party)?;
+                let text = pkgs.join("\n");
+                emit_ok(
+                    as_json,
+                    "app.list",
+                    json!({ "count": pkgs.len(), "packages": pkgs }),
+                    &text,
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Current => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let meta = adb.screen_meta(&dev.serial, 8.0)?;
+                let text = format!("{} ({})", meta.app_pkg, meta.focus_window);
+                emit_ok(
+                    as_json,
+                    "app.current",
+                    json!({ "app_pkg": meta.app_pkg, "focus_window": meta.focus_window }),
+                    &text,
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Notifications {
+            max_items,
+            pkg_filter,
+            redact,
+        } => {
+            let (adb, dev, _) = make_driver(cli, 10.0)?;
+            let res = fetch_notifications(
+                &adb,
+                &dev.serial,
+                *max_items,
+                pkg_filter.as_deref(),
+                *redact,
+                12.0,
+            )?;
+            let mut lines = Vec::new();
+            if let Some(arr) = res["notifications"].as_array() {
+                for n in arr {
+                    let mut parts = vec![n["package"].as_str().unwrap_or("").to_string()];
+                    if let Some(t) = n["title"].as_str()
+                        && !t.is_empty()
+                    {
+                        parts.push(format!("{t:?}"));
+                    }
+                    if let Some(t) = n["text"].as_str()
+                        && !t.is_empty()
+                    {
+                        parts.push(format!("{t:?}"));
+                    }
+                    lines.push(parts.join(" "));
+                }
+            }
+            let text = if lines.is_empty() {
+                "(no active notifications)".to_string()
+            } else {
+                lines.join("\n")
+            };
+            emit_ok(as_json, "notifications", res, &text, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Clipboard { sub } => match sub {
+            ClipboardCmd::Get => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = drv.clipboard_get()?;
+                let t = res["text"].as_str().unwrap_or("").to_string();
+                emit_ok(as_json, "clipboard.get", res, &t, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            ClipboardCmd::Set { text } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = drv.clipboard_set(text)?;
+                let msg = format!("clipboard set ({} chars)", res["chars"]);
+                emit_ok(as_json, "clipboard.set", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Rotate { mode } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.rotate(mode)?;
+            let msg = format!("rotation={}", res["mode"].as_str().unwrap_or(""));
+            emit_ok(as_json, "rotate", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Theme { mode } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.set_theme(mode)?;
+            let msg = format!(
+                "theme={} ({})",
+                res["theme"].as_str().unwrap_or(""),
+                res["readback"].as_str().unwrap_or("")
+            );
+            emit_ok(as_json, "theme", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Net { sub } => match sub {
+            NetCmd::Status => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = net_status(&adb, &dev.serial, 8.0)?;
+                let msg = format!(
+                    "wifi={} data={} airplane={} ip={}",
+                    if res["wifi_enabled"].as_bool() == Some(true) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if res["mobile_data_enabled"].as_bool() == Some(true) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if res["airplane_mode"].as_bool() == Some(true) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    res["wifi_ip"].as_str().unwrap_or("none")
+                );
+                emit_ok(as_json, "net.status", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            NetCmd::Wifi { state, force } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let mode = format!("wifi-{state}");
+                let _g = store.lock(lock_to)?;
+                let res = net_set(&adb, &dev.serial, &mode, *force, 10.0)?;
+                macro_record_step(
+                    &store,
+                    json!({ "action": "net", "mode": mode, "force": force }),
+                )?;
+                emit_ok(
+                    as_json,
+                    "net.wifi",
+                    res,
+                    &format!("net {mode}"),
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+            NetCmd::Data { state } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let mode = format!("data-{state}");
+                let _g = store.lock(lock_to)?;
+                let res = net_set(&adb, &dev.serial, &mode, false, 10.0)?;
+                macro_record_step(&store, json!({ "action": "net", "mode": mode }))?;
+                emit_ok(
+                    as_json,
+                    "net.data",
+                    res,
+                    &format!("net {mode}"),
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+            NetCmd::Offline { force } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = net_set(&adb, &dev.serial, "offline", *force, 10.0)?;
+                macro_record_step(
+                    &store,
+                    json!({ "action": "net", "mode": "offline", "force": force }),
+                )?;
+                emit_ok(
+                    as_json,
+                    "net.offline",
+                    res,
+                    "net offline",
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+            NetCmd::Online => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = net_set(&adb, &dev.serial, "online", false, 10.0)?;
+                macro_record_step(&store, json!({ "action": "net", "mode": "online" }))?;
+                emit_ok(as_json, "net.online", res, "net online", Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            NetCmd::Reset => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = net_set(&adb, &dev.serial, "reset", false, 10.0)?;
+                macro_record_step(&store, json!({ "action": "net", "mode": "reset" }))?;
+                emit_ok(
+                    as_json,
+                    "net.reset",
+                    res,
+                    "net reset (online)",
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Battery { sub } => match sub {
+            BatteryCmd::Status => {
+                let (adb, dev, _) = make_driver(cli, 10.0)?;
+                let res = battery_status(&adb, &dev.serial, 8.0)?;
+                let msg = format!(
+                    "battery={}% status={} temp={}C usb={}",
+                    res["level_pct"],
+                    res["status"].as_str().unwrap_or("unknown"),
+                    res["temp_c"],
+                    res["usb_powered"]
+                );
+                emit_ok(as_json, "battery.status", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            BatteryCmd::Set(args) => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = battery_set(
+                    &adb,
+                    &dev.serial,
+                    args.level,
+                    args.status.as_deref(),
+                    args.unplug,
+                    8.0,
+                )?;
+                let mut step = json!({ "action": "battery" });
+                if let Some(l) = args.level {
+                    step["level"] = json!(l);
+                }
+                if let Some(ref s) = args.status {
+                    step["status"] = json!(s);
+                }
+                if args.unplug {
+                    step["unplug"] = json!(true);
+                }
+                macro_record_step(&store, step)?;
+                let msg = format!(
+                    "battery mocked level={}% status={}",
+                    res["battery"]["level_pct"],
+                    res["battery"]["status"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "battery.set", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            BatteryCmd::Reset => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = battery_reset(&adb, &dev.serial, 8.0)?;
+                macro_record_step(&store, json!({ "action": "battery", "reset": true }))?;
+                let msg = format!(
+                    "battery reset level={}% status={}",
+                    res["battery"]["level_pct"],
+                    res["battery"]["status"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "battery.reset", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Session { sub } => match sub {
+            SessionCmd::Start {
+                out_dir,
+                pkg,
+                record,
+                max_seconds,
+                bit_rate,
+                size,
+            } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = session_start(
+                    &drv,
+                    out_dir,
+                    pkg.as_deref(),
+                    *record,
+                    *max_seconds,
+                    *bit_rate,
+                    size.as_deref(),
+                )?;
+                let rec_note = if res["recording"].as_bool() == Some(true) {
+                    " recording=on"
+                } else {
+                    ""
+                };
+                let pkg_note = pkg
+                    .as_ref()
+                    .map(|p| format!(" pkg={p}"))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "session started out={}{pkg_note}{rec_note}",
+                    res["out_dir"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "session.start", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            SessionCmd::Status => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = session_status(&drv);
+                let msg = if res["active"].as_bool() == Some(true) {
+                    format!(
+                        "active out={} elapsed={}s recording={}",
+                        res["out_dir"].as_str().unwrap_or(""),
+                        res["elapsed_sec"],
+                        res["recording_active"]
+                    )
+                } else {
+                    "inactive".to_string()
+                };
+                emit_ok(as_json, "session.status", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            SessionCmd::Stop { out_dir } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = session_stop(&drv, out_dir.as_deref())?;
+                let msg = format_session_summary(&res);
+                emit_ok(as_json, "session.stop", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Logs {
+            package,
+            since,
+            max_lines,
+            min_level,
+            crash_only,
+            strict_attribution,
+        } => {
+            let (adb, dev, _) = make_driver(cli, 10.0)?;
+            let res = fetch_package_logs(
+                &adb,
+                &dev.serial,
+                package,
+                if *since == 0 { None } else { Some(*since) },
+                *max_lines,
+                min_level,
+                *crash_only,
+                *strict_attribution,
+                15.0,
+            )?;
+            let lines: Vec<&str> = res["entries"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|e| e["line"].as_str()).collect())
+                .unwrap_or_default();
+            let text = if lines.is_empty() {
+                format!("(no matching logs for {package})")
+            } else {
+                lines.join("\n")
+            };
+            emit_ok(as_json, "logs", res, &text, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Vitals { pkg } => {
+            let (adb, dev, _) = make_driver(cli, 10.0)?;
+            let res = fetch_vitals(&adb, &dev.serial, pkg.as_deref(), 12.0)?;
+            let mut lines = vec![format!(
+                "battery={}% temp={}C usb={} app={}",
+                res["battery"]["level_pct"],
+                res["battery"]["temp_c"],
+                res["battery"]["usb_powered"],
+                res["display"]["app_pkg"].as_str().unwrap_or("")
+            )];
+            if let Some(mem) = res.get("memory")
+                && mem["available"].as_bool() == Some(true)
+            {
+                lines.push(format!("memory_pss={}KB", mem["total_pss_kb"]));
+            }
+            if let Some(gfx) = res.get("gfxinfo")
+                && gfx["available"].as_bool() == Some(true)
+            {
+                lines.push(format!(
+                    "gfx frames={} janky={} ({}%) p90={}ms p99={}ms",
+                    gfx["total_frames"],
+                    gfx["janky_frames"],
+                    gfx["janky_pct"],
+                    gfx["p90_ms"],
+                    gfx["p99_ms"]
+                ));
+            }
+            emit_ok(as_json, "vitals", res, &lines.join("\n"), Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Record { sub } => match sub {
+            RecordCmd::Start {
+                out_path,
+                time_limit,
+                bit_rate,
+                size,
+                overwrite,
+            } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = record_start(
+                    &adb,
+                    &dev.serial,
+                    &store,
+                    out_path,
+                    *time_limit,
+                    *bit_rate,
+                    size.as_deref(),
+                    *overwrite,
+                )?;
+                let msg = format!(
+                    "recording started pid={} out={}",
+                    res["pid"],
+                    res["local_out"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "record.start", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            RecordCmd::Status => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let res = record_status(&adb, &dev.serial, &store);
+                let msg = format!("record status={}", res["status"].as_str().unwrap_or("idle"));
+                emit_ok(as_json, "record.status", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            RecordCmd::Stop {
+                out_path,
+                overwrite,
+            } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = record_stop(&adb, &dev.serial, &store, out_path.as_deref(), *overwrite)?;
+                let msg = format!(
+                    "saved {} ({} bytes)",
+                    res["path"].as_str().unwrap_or(""),
+                    res["bytes"]
+                );
+                emit_ok(as_json, "record.stop", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            RecordCmd::Discard => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = record_discard(&adb, &dev.serial, &store)?;
+                emit_ok(
+                    as_json,
+                    "record.discard",
+                    res,
+                    "recording discarded",
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Wake => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let _g = store.lock(lock_to)?;
+            let meta = adb.wake(&dev.serial, 10.0)?;
+            let msg = format!("awake={} locked={}", meta.awake, meta.locked);
+            emit_ok(as_json, "wake", json!(meta), &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Stayon { mode } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let _g = store.lock(lock_to)?;
+            let res = adb.set_stayon(&dev.serial, mode, 8.0)?;
+            let msg = format!(
+                "stayon {} -> {}",
+                res["previous"].as_str().unwrap_or(""),
+                res["current"].as_str().unwrap_or("")
+            );
+            emit_ok(as_json, "stayon", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Wifi { sub } => match sub {
+            WifiCmd::Enable { port } => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let res = adb.wifi_enable(&dev, *port)?;
+                store.save_wifi(&res)?;
+                let msg = format!(
+                    "wifi adb enabled: {} ({})",
+                    res["wifi_serial"].as_str().unwrap_or(""),
+                    res["warning"].as_str().unwrap_or("")
+                );
+                emit_ok(as_json, "wifi.enable", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+            WifiCmd::Disable => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let saved = store.load_wifi();
+                let recorded = saved
+                    .as_ref()
+                    .and_then(|v| v.get("wifi_serial"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let res = adb.wifi_disable(&dev.serial, recorded)?;
+                store.clear_wifi();
+                emit_ok(
+                    as_json,
+                    "wifi.disable",
+                    res,
+                    "restored usb adb",
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Ime { sub } => match sub {
+            ImeCmd::Restore => {
+                let (adb, dev, store) = make_driver(cli, 10.0)?;
+                let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+                let _g = store.lock(lock_to)?;
+                let res = drv.restore_ime()?;
+                let msg = if res["restored"].as_bool() == Some(true) {
+                    format!(
+                        "restored IME -> {}",
+                        res["previous_ime"].as_str().unwrap_or("")
+                    )
+                } else {
+                    format!("no IME restore ({})", res["reason"].as_str().unwrap_or(""))
+                };
+                emit_ok(as_json, "ime.restore", res, &msg, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::State { sub } => match sub {
+            StateCmd::Reset => {
+                let (_, dev, store) = make_driver(cli, 10.0)?;
+                let _g = store.lock(lock_to)?;
+                let new_epoch = store.reset_refs()?;
+                emit_ok(
+                    as_json,
+                    "state.reset",
+                    json!({ "epoch": new_epoch }),
+                    &format!("state reset to epoch={new_epoch}"),
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Shell { command } => {
+            let (adb, dev, _) = make_driver(cli, 10.0)?;
+            let raw_cmd = command.join(" ");
+            let proc = adb.shell_raw(&dev.serial, &raw_cmd, 60.0, false)?;
+            if as_json {
+                if proc.returncode != 0 {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "ok": false,
+                            "command": "shell",
+                            "device": dev.serial,
+                            "error": {
+                                "code": "shell_failed",
+                                "message": format!("Remote shell exited with status {}.", proc.returncode),
+                                "returncode": proc.returncode,
+                                "stdout": proc.stdout,
+                                "stderr": proc.stderr,
+                            },
+                        }))
+                        .unwrap()
+                    );
+                    return Ok(EXIT_ERROR);
+                }
+                emit_ok(
+                    as_json,
+                    "shell",
+                    json!({ "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr }),
+                    "",
+                    Some(&dev.serial),
+                );
+                Ok(EXIT_OK)
+            } else {
+                if !proc.stdout.is_empty() {
+                    print!("{}", proc.stdout);
+                }
+                if !proc.stderr.is_empty() {
+                    eprint!("{}", proc.stderr);
+                }
+                Ok(proc.returncode)
+            }
+        }
+    }
+}

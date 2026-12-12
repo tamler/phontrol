@@ -5,61 +5,37 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv run --python 3.12 ruff format --check src tests
-      - run: uv run --python 3.12 ruff check src tests
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
 
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Run pytest
-        run: uv run --python ${{ matrix.python-version }} pytest -v
-
-  wheel:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Build wheel and verify contents
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run cargo test
+        run: cargo test --verbose
+      - name: Smoke test release binary
         run: |
-          uv build
-          python3 -c '
-          import glob, zipfile
-          whl = glob.glob("dist/phontrol-*.whl")[0]
-          with zipfile.ZipFile(whl) as zf:
-              names = zf.namelist()
-              assert len(names) == len(set(names)), f"Duplicate entries: {names}"
-              assert "phontrol/swift/phontrol_ocr.swift" in names
-              assert "phontrol/data/SKILL.md" in names
-              print("Wheel verified:", len(names), "unique entries")
-          '
-      - name: Smoke test installed wheel outside repo
-        run: |
-          WHEEL=$(ls "$PWD"/dist/phontrol-*.whl)
-          uv venv --python 3.12 /tmp/phontrol-ci-venv
-          uv pip install --python /tmp/phontrol-ci-venv/bin/python "$WHEEL"
-          cd /tmp
-          /tmp/phontrol-ci-venv/bin/phontrol --help | grep -q "phontrol"
-          SKILL_OUT=$(/tmp/phontrol-ci-venv/bin/phontrol skill print)
-          echo "$SKILL_OUT" | grep -q "name: phontrol"
-          DOC_JSON=$(/tmp/phontrol-ci-venv/bin/phontrol --json doctor)
-          python3 -c '
-          import json, sys
-          payload = json.loads(sys.argv[1])
-          assert payload["ok"] is True
-          assert payload["command"] == "doctor"
-          assert isinstance(payload["data"]["checks"], list)
-          assert len(payload["data"]["checks"]) >= 4
-          ' "$DOC_JSON"
+          cargo build --release
+          ./target/release/phontrol --version
+          ./target/release/phontrol --help | grep -q "phontrol"
+          ./target/release/phontrol skill print | grep -q "name: phontrol"
+          ./target/release/phontrol --json doctor | grep -q '"command":"doctor"'

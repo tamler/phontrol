@@ -13,7 +13,8 @@ Use `phontrol` to operate a dedicated Android phone from the shell. It has no in
 
 1. Inspect setup & screen:
    ```bash
-   phontrol doctor              # check adb, device auth, IME, and OCR backend
+   phontrol doctor              # check adb, device auth, IME, u2 server, and OCR backend
+   phontrol setup               # one-time SHA-256 verified install of optional Unicode IME & u2 server
    phontrol status
    phontrol screen              # compact [epoch.n] role "label" @x,y list
    phontrol screen --ocr-auto   # auto-runs local OCR on sparse/game screens
@@ -23,7 +24,7 @@ Use `phontrol` to operate a dedicated Android phone from the shell. It has no in
    phontrol tap 1.4                          # fail-closed verification before tapping
    phontrol tap-text "Post" --ocr-fallback   # find & tap in one turn (use --index N if ambiguous)
    phontrol hold 360,780 --ms 1500           # press-and-hold (games, menus, hold-to-record)
-   phontrol find-image ./play_icon.png --tap # pure-Pillow template match & tap for icon-only UIs
+   phontrol find-image ./play_icon.png --tap # native Rust template match & tap for icon-only UIs
    phontrol type "caption #fyp 🔥" --ref 1.8 --enter
    phontrol scroll down
    phontrol key back

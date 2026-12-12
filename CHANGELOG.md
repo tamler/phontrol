@@ -2,6 +2,15 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.4.0] - 2026-12-12
+
+### Changed — Full Rust Rewrite (`~3.9 MB` single binary, `~4 ms` startup)
+- **Rewrote the entire CLI in Rust** (`edition = "2024"`, MSRV `1.85`, zero Python/venv/runtime dependencies) with 100% feature parity across all 35 commands.
+- **Native ADB TCP wire protocol (`src/adb.rs`, `src/u2.rs`):** Direct `127.0.0.1:5037` -> `host:transport:<serial>` -> `tcp:9008` JSON-RPC 2.0 client for fast UI hierarchy dumps and clipboard access, with zero-APK `uiautomator dump` fallback.
+- **Native Rust vision (`src/vision.rs`):** Pure-Rust coarse-to-fine Normalized Cross-Correlation (`find-image`) and zero-font-dependency Set-of-Mark `--annotate` / `--grid` / `--crop` overlays.
+- **Added `phontrol setup`:** Downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` `u2.apk` helper (for `AdbKeyboard` Unicode/emoji IME and fast JSON-RPC) without committing any binary APKs to git.
+- **Release binaries & Rust CI:** Switched GitHub Actions to `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and automated prebuilt release archives (`macos-arm64`, `macos-x86_64`, `linux-x86_64`).
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

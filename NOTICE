@@ -5,3 +5,9 @@ This product includes design concepts inspired by DIYgod/pinky
 (https://github.com/DIYgod/pinky), licensed under the Apache License, Version 2.0,
 including its compact `[ref] role "label" @x,y` screen representation, monotonic
 reference identity table, and `+`/`-`/`~` screen diff format.
+
+The optional `phontrol setup` command downloads and SHA-256-verifies the prebuilt
+`u2.apk` Android helper from openatx/uiautomator2
+(https://github.com/openatx/uiautomator2), licensed under the MIT License
+(Copyright (c) 2017 openatx). No prebuilt APK binaries are committed to this
+repository.

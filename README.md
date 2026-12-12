@@ -5,14 +5,14 @@
 <p align="center">
   <a href="https://github.com/tamler/phontrol/actions/workflows/ci.yml"><img src="https://github.com/tamler/phontrol/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/tamler/phontrol/releases"><img src="https://img.shields.io/github/v/release/tamler/phontrol?include_prereleases&label=release" alt="Release"></a>
-  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12%2B-3776ab.svg" alt="Python 3.12+"></a>
+  <img src="https://img.shields.io/badge/rust-1.88%2B-f97316.svg" alt="Rust 1.88+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="Apache-2.0 License"></a>
-  <img src="https://img.shields.io/badge/telemetry-none-10b981.svg" alt="Zero Telemetry">
+  <img src="https://img.shields.io/badge/binary-~3.9MB%20%C2%B7%204ms-10b981.svg" alt="~3.9MB Single Binary">
 </p>
 
 <p align="center">
-  <b>Give your AI agents full, unattended control over a dedicated Android phone — from a tiny CLI.</b><br>
-  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. No MCP schema bloat, no desktop app, no approval popups.
+  <b>Give your AI agents full, unattended control over a dedicated Android phone — from a single 3.9 MB Rust CLI.</b><br>
+  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. ~4ms startup, zero MCP schema bloat, zero Python/Node runtime, no approval popups.
 </p>
 
 ---
@@ -21,15 +21,16 @@
 
 Most phone-control tools either inject thousands of tokens of MCP tool definitions into every turn, or block unattended automation behind interactive approval popups. **Phontrol** is a single CLI designed for **dedicated Android phones** used for app automation, game testing, social/video workflows, and device QA.
 
-| | **Phontrol** | Typical MCP Phone Servers | Human-in-the-Loop Gateways |
+| | **Phontrol (Rust)** | Typical MCP Phone Servers | Human-in-the-Loop Gateways |
 | --- | :---: | :---: | :---: |
-| **Context cost per turn** | ~50-line `SKILL.md` (loaded on demand) | 2,000–4,000+ tokens every turn | 2,000+ tokens every turn |
+| **Install & runtime** | Single ~3.9 MB binary (~4ms startup) | Python/Node + venv + server | Desktop app + companion APK |
+| **Context cost per turn** | ~55-line `SKILL.md` (loaded on demand) | 2,000–4,000+ tokens every turn | 2,000+ tokens every turn |
 | **Unattended automation** | Yes — zero approval popups | Usually | No — pauses for manual clicks |
 | **Compact `[ref]` + delta diffs** | Yes (`[1.4]`, `+`/`-`/`~`, `no change`) | Rarely (raw XML dumps) | Yes |
 | **Local OCR for games / canvases** | Apple Vision (macOS) + Tesseract fallback | Usually none | Desktop-app dependent |
 | **Clipboard-free Unicode + emoji** | Yes (`AdbKeyboard` base64 broadcast) | Often breaks on emojis | Companion app |
 | **Turn-savers (`tap-text`, `read-list`, `batch`, `macro`)** | Built-in (+ zero-token replay) | Manual multi-turn loops | Partial |
-| **Visual vision helpers (`shot --annotate --grid`, `find-image`)** | Built-in (pure Pillow) | Raw screenshots only | Raw screenshots only |
+| **Visual vision helpers (`shot --annotate --grid`, `find-image`)** | Native Rust (zero OpenCV/Python deps) | Raw screenshots only | Raw screenshots only |
 | **Unattended helpers (`share`, `popup dismiss`, `otp`, `session`)** | Built-in | None | None |
 
 ## What an Agent Actually Sees
@@ -66,28 +67,32 @@ ocr "SCORE 999" @320,750
 
 ## Quick Install (30 seconds)
 
-**Prerequisites:** `adb` on `PATH` (`brew install android-platform-tools` on macOS, `sudo apt install adb` on Ubuntu/Debian), Python 3.12+ with [`uv`](https://docs.astral.sh/uv/), and a dedicated Android phone with **Developer options → USB debugging** enabled.
+**Prerequisites:** `adb` on `PATH` (`brew install android-platform-tools` on macOS, `sudo apt install adb` on Ubuntu/Debian) and a dedicated Android phone with **Developer options → USB debugging** enabled.
 
 ```bash
-# 1. Install phontrol CLI
-uv tool install git+https://github.com/tamler/phontrol
+# 1. Install phontrol (Rust single binary — or download a prebuilt binary from Releases)
+cargo install --git https://github.com/tamler/phontrol
 
-# 2. Verify adb, phone authorization, IME, and OCR backend
+# 2. Verify adb, phone authorization, IME, u2 server, and OCR backend
 phontrol doctor
 
-# 3. Install the bundled agent skill (for Antigravity, Codex, Claude Code)
+# 3. (Optional) One-time setup for Unicode/emoji IME & fast JSON-RPC hierarchy server
+phontrol setup
+
+# 4. Install the bundled agent skill (for Antigravity, Codex, Claude Code)
 phontrol skill install --target both
 ```
 
 <details>
-<summary><b>Install from a local clone or editable dev checkout</b></summary>
+<summary><b>Download prebuilt binary or build from a local clone</b></summary>
 
+Prebuilt `macos-arm64`, `macos-x86_64`, and `linux-x86_64` binaries with SHA-256 checksums are attached to every [GitHub Release](https://github.com/tamler/phontrol/releases).
+
+Or build locally with Rust 1.88+:
 ```bash
 git clone https://github.com/tamler/phontrol.git
 cd phontrol
-uv tool install .
-# or editable during development:
-uv tool install --editable .
+cargo install --path .
 ```
 
 </details>
@@ -149,32 +154,33 @@ phontrol read-list --max-screens 5
 
 ## Support Matrix
 
-| Surface | Status in `v0.3.0` |
+| Surface | Status in `v0.4.0` (Rust) |
 | --- | --- |
-| **macOS Apple Silicon (`arm64`) — Python 3.12, 3.13, 3.14, 3.15** | Verified in CI & locally (native Apple Vision OCR) |
-| **Ubuntu Linux — Python 3.12, 3.13, 3.14** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 (`arm64-v8a`) over USB-C** | Core controls + read-only checks verified live; mutating v0.2/v0.3 workflows covered by unit tests |
+| **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
+| **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
+| **Android 11 (`arm64-v8a`) over USB-C** | Core controls + `screen`/`doctor`/`net`/`battery` verified live; mutating workflows covered by unit & integration tests |
 | **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
 
-*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Third-party apps are automated through generic Android UI, MediaStore, `ACTION_VIEW`, and `ACTION_SEND` intents rather than private app APIs.
+*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Third-party apps are automated through generic Android UI, MediaStore, `ACTION_VIEW`, and `ACTION_SEND` intents rather than private app APIs. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
 
 ## Command Reference
 
 Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
-<summary><b>All 34 Commands & Exit Codes</b></summary>
+<summary><b>All 35 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
-| `doctor [--strict]` | Zero-mutation check of ADB, device auth, screen lock, IME, and OCR backend |
-| `skill <print\|install>` | Print or install the bundled agent `SKILL.md` |
+| `doctor [--strict]` | Zero-mutation check of runtime, ADB, device auth, screen lock, IME, `u2` server, and OCR |
+| `setup [--apk PATH]` | Download (SHA-256 verified) & install optional MIT `u2.apk` for Unicode IME & fast JSON-RPC |
+| `skill <print\|install>` | Print or install the embedded agent `SKILL.md` |
 | `devices` / `status` | List attached ADB devices / inspect foreground app, size, rotation, lock state |
 | `screen [--diff] [--session S] [--ocr\|--ocr-auto] [--max-elements N\|--all] [--shot PATH]` | Compact UI tree (`[epoch.n]`) + optional OCR + delta diffs |
 | `tap <ref\|x,y> [--long MS] [--double] [--verify/--no-verify] [--strict-bounds]` | Tap or long-press verified ref or coordinates |
 | `hold <ref\|x,y> [--ms 1000] [--verify/--no-verify]` | Dedicated press-and-hold gesture (games, drag handles, hold-to-record) |
 | `tap-text <query> [--exact] [--ocr\|--ocr-fallback] [--index N] [--long MS] [--double]` | Find & tap text in one turn (fail-closed if ambiguous) |
-| `find-image <template.png> [--threshold 0.85] [--crop X,Y,W,H] [--scales 1.0] [--tap]` | Pure-Pillow coarse-to-fine NCC icon/sprite matcher |
+| `find-image <template.png> [--threshold 0.85] [--crop X,Y,W,H] [--scales 1.0] [--tap]` | Native Rust coarse-to-fine NCC icon/sprite matcher |
 | `read-list [--direction down\|up] [--max-screens 5] [--max-items 200]` | Scroll a list and collect overlap-deduplicated items in one call |
 | `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps under one device lock |
 | `macro <start\|status\|stop\|run>` | Record CLI commands to JSON and replay them deterministically with zero LLM turns |
@@ -213,10 +219,10 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 ## Development & Contributing
 
 ```bash
-uv run ruff format --check src tests
-uv run ruff check src tests
-uv run pytest -v
-uv build
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --verbose
+cargo build --release
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).

@@ -1,0 +1,244 @@
+use serde_json::{Value, json};
+
+use crate::adb::{AdbClient, RealAdb, find_adb_binary, resolve_adb_endpoint};
+use crate::ocr::probe_ocr_backend;
+use crate::u2::{U2_IME_ID, u2_ping};
+
+fn find_in_path(name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+pub fn run_doctor(serial_flag: Option<&str>) -> Value {
+    let mut checks: Vec<Value> = Vec::new();
+    let mut add = |name: &str, status: &str, detail: String| {
+        checks.push(json!({ "name": name, "status": status, "detail": detail }));
+    };
+
+    add(
+        "runtime",
+        "pass",
+        format!(
+            "phontrol {} ({}/{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
+
+    let endpoint = match resolve_adb_endpoint() {
+        Ok(ep) => {
+            add("adb_endpoint", "pass", format!("{}:{}", ep.host, ep.port));
+            Some(ep)
+        }
+        Err(e) => {
+            add("adb_endpoint", "fail", e.message);
+            None
+        }
+    };
+
+    let adb_client: Option<RealAdb> = match (endpoint, find_adb_binary()) {
+        (Some(ep), Ok(bin)) => {
+            let client = RealAdb {
+                adb_bin: bin.clone(),
+                endpoint: ep,
+            };
+            match client.run(&["version"], None, 5.0, false) {
+                Ok(out) if out.returncode == 0 => {
+                    let first = out.stdout.lines().next().unwrap_or("adb").trim();
+                    add("adb", "pass", format!("{first} ({bin})"));
+                    Some(client)
+                }
+                Ok(out) => {
+                    add(
+                        "adb",
+                        "fail",
+                        format!(
+                            "adb version failed (exit {}): {}",
+                            out.returncode,
+                            out.stderr.trim()
+                        ),
+                    );
+                    None
+                }
+                Err(e) => {
+                    add("adb", "fail", e.message);
+                    None
+                }
+            }
+        }
+        (_, Err(e)) => {
+            add("adb", "fail", e.message);
+            None
+        }
+        _ => None,
+    };
+
+    if let Some(ref adb) = adb_client {
+        match adb.list_devices(8.0) {
+            Ok(devices) => {
+                let online: Vec<_> = devices.iter().filter(|d| d.state == "device").collect();
+                let requested = serial_flag
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        std::env::var("PHONTROL_SERIAL")
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                let target_serial = if let Some(ref req) = requested {
+                    if online.iter().any(|d| d.serial == *req) {
+                        add("devices", "pass", format!("requested {req} online"));
+                        Some(req.clone())
+                    } else {
+                        let states = devices
+                            .iter()
+                            .map(|d| format!("{} ({})", d.serial, d.state))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        add(
+                            "devices",
+                            "fail",
+                            format!(
+                                "requested device {req:?} not online (attached: {})",
+                                if states.is_empty() { "none" } else { &states }
+                            ),
+                        );
+                        None
+                    }
+                } else if online.is_empty() {
+                    let msg = if devices.is_empty() {
+                        "No Android devices connected via ADB.".to_string()
+                    } else {
+                        format!(
+                            "No online devices (attached: {})",
+                            devices
+                                .iter()
+                                .map(|d| format!("{}={}", d.serial, d.state))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    add("devices", "warn", msg);
+                    None
+                } else {
+                    let desc = online
+                        .iter()
+                        .map(|d| {
+                            if d.model.is_empty() {
+                                d.serial.clone()
+                            } else {
+                                format!("{} ({})", d.serial, d.model)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    add(
+                        "devices",
+                        "pass",
+                        format!("{} online: {desc}", online.len()),
+                    );
+                    if online.len() == 1 {
+                        Some(online[0].serial.clone())
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(ser) = target_serial {
+                    match adb.screen_meta(&ser, 6.0) {
+                        Ok(meta) => {
+                            if meta.locked {
+                                add(
+                                    "screen_lock",
+                                    "warn",
+                                    format!("{ser} is locked (unlock or remove screen lock)"),
+                                );
+                            } else {
+                                add(
+                                    "screen_lock",
+                                    "pass",
+                                    format!("{ser} unlocked ({}x{})", meta.width, meta.height),
+                                );
+                            }
+                        }
+                        Err(e) => add("screen_lock", "warn", e.message),
+                    }
+                    let user = adb
+                        .shell_args(&ser, &["am", "get-current-user"], 4.0, false)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let u = if !user.is_empty() && user.chars().all(|c| c.is_ascii_digit()) {
+                        user
+                    } else {
+                        "0".to_string()
+                    };
+                    let ime_list = adb
+                        .shell_args(&ser, &["ime", "list", "-a", "-s", "--user", &u], 5.0, false)
+                        .unwrap_or_default();
+                    if ime_list.lines().any(|l| l.trim() == U2_IME_ID) {
+                        add("unicode_ime", "pass", format!("{U2_IME_ID} installed"));
+                    } else {
+                        add(
+                            "unicode_ime",
+                            "warn",
+                            format!(
+                                "{U2_IME_ID} not installed (run `phontrol setup` for emoji/Unicode typing)"
+                            ),
+                        );
+                    }
+                    if u2_ping(adb, &ser, 1.5) {
+                        add(
+                            "u2_server",
+                            "pass",
+                            "on-device JSON-RPC server running on tcp:9008".to_string(),
+                        );
+                    } else {
+                        add(
+                            "u2_server",
+                            "warn",
+                            "u2 server idle (starts automatically if /data/local/tmp/u2.apk exists, or run `phontrol setup`)".to_string(),
+                        );
+                    }
+                }
+            }
+            Err(e) => add("devices", "fail", e.message),
+        }
+    }
+
+    let (backend, ocr_ok, ocr_detail) = probe_ocr_backend();
+    add(
+        "ocr",
+        if ocr_ok { "pass" } else { "warn" },
+        format!("{backend}: {ocr_detail}"),
+    );
+
+    if let Some(ff) = find_in_path("ffprobe") {
+        add("ffprobe", "pass", ff);
+    } else {
+        add(
+            "ffprobe",
+            "warn",
+            "ffprobe not on PATH (optional; built-in MP4 validator active)".to_string(),
+        );
+    }
+
+    let fails = checks.iter().filter(|c| c["status"] == "fail").count();
+    let warns = checks.iter().filter(|c| c["status"] == "warn").count();
+    json!({
+        "healthy": fails == 0,
+        "strict_healthy": fails == 0 && warns == 0,
+        "fail_count": fails,
+        "warn_count": warns,
+        "checks": checks,
+    })
+}

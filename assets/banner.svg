@@ -38,14 +38,14 @@
     <rect x="38" y="220" width="174" height="28" rx="14" fill="#1e1b33" stroke="#a78bfa" stroke-opacity="0.45"/>
     <text x="125" y="238" text-anchor="middle" fill="#c4b5fd">Unicode + Emoji IME</text>
 
-    <rect x="222" y="220" width="118" height="28" rx="14" fill="#1f2937" stroke="#64748b" stroke-opacity="0.45"/>
-    <text x="281" y="238" text-anchor="middle" fill="#e2e8f0">Apache-2.0</text>
+    <rect x="222" y="220" width="118" height="28" rx="14" fill="#2b1710" stroke="#f97316" stroke-opacity="0.55"/>
+    <text x="281" y="238" text-anchor="middle" fill="#fdba74">Rust · 4ms</text>
   </g>
 
   <!-- Install box -->
   <rect x="38" y="268" width="388" height="36" rx="8" fill="#090d16" stroke="#1f2937"/>
   <text x="52" y="290" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">$</text>
-  <text x="66" y="290" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2">uv tool install git+https://github.com/tamler/phontrol</text>
+  <text x="66" y="290" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2">cargo install --git https://github.com/tamler/phontrol</text>
 
   <!-- Right column: Terminal window -->
   <rect x="454" y="28" width="514" height="284" rx="12" fill="url(#termBg)" stroke="#243045" stroke-width="1.5"/>
