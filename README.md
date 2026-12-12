@@ -98,6 +98,20 @@ phontrol skill install --target both
 
 </details>
 
+## What's New in `v0.7.0` — Agent Context & Turn-Saver Release
+
+1. **1-Call Stateful Alert & Info Rollup (`phontrol digest`):**
+   - Replaces 4–5 separate polling commands (`notifications`, `sms list`, `call status`, `battery`, `net`) with one compact rollup grouped `by_app`, plus new SMS (ascending ID pagination, per-Android-user watermarks) and device health alerts (`low_battery`, `high_temp`, `network_offline`, `call_ringing`, `screen_locked`).
+   - `--since-last [--cursor NAME]` returns a single-line `no new updates (bat=... wifi=... call=...)` when idle, tracks active-set notification transitions + delivered-only pagination (`notifications_more_pending` / `sms_more_pending`) so zero events are dropped, and supports `--peek`, `--reset`, `--pkg pkg1,pkg2`, `--redact`, and `--no-sms`.
+   - `--follow --interval 15 [--duration SEC] [--out alerts.jsonl]` runs a zero-token background alert watcher that writes `0600` JSONL events ONLY when something new arrives (committing cursors only after durable sink writes).
+2. **Interactive-Only Screen Filter (`phontrol screen --interactive` / `-i`):**
+   - Filters noisy social feeds (X, TikTok, Instagram) down to interactive controls (`clickable`, `editable`, `long-clickable`, `checkable`, `scrollable`) while preserving exact full-tree `[epoch.n]` ref numbers and cleanly resetting diffs across view switches.
+3. **1-Turn Atomic Form Filler (`phontrol fill`):**
+   - `phontrol fill --field "Username=alice" --field "Password=..." --submit "Sign In"` preflight-matches every input (by label, hint, or resource-id tail) and the exact submit button identity BEFORE mutating anything, switches `AdbKeyboard` once, re-verifies focus after taps, never echoes field values in errors/fleet reports, and reports `filled_fields` on partial failure.
+4. **Inline Post-Action Diff (`--after` on `tap`, `hold`, `tap-text`, `type`, `scroll`, `swipe`, `key`, `fill`):**
+   - Waits briefly (`--after-ms 350`) and returns the compact session diff in the SAME turn — preserving the session's `--interactive` / `--max-elements` baseline settings and always returning `action_completed: true` + `after_error` if observation fails so agents never double-submit.
+5. **MCP Expanded to 22 Tools:** Added `phontrol_digest` and `phontrol_fill` plus `interactive` on `phontrol_screen` with strict upfront JSON-RPC `-32602` validation.
+
 ## What's New in `v0.6.0` — Direct Phone Comms & Mobile Chrome CDP
 
 1. **Direct Calls, SMS, Contacts & Messaging (`call`, `sms`, `contacts`, `msg`):**
@@ -120,9 +134,25 @@ phontrol skill install --target both
 3. **Rolling Game Dashcam (`phontrol dashcam`):** Keeps the last `N` seconds of frames in a bounded in-memory ring buffer (`--buffer-secs 30`), catches Java + native (`DEBUG`/`Fatal signal`) crashes (`--stop-on-crash --pkg com.studio.game`), tracks active vs. frozen frame pacing on Unity/Godot/Vulkan games where `gfxinfo` reports 0 frames, and auto-encodes `dashcam.mp4` at true capture framerate when `ffmpeg` is present.
 4. **Native ADB TCP Wire Protocol + Tailscale Security:** Talks directly to `ADB_SERVER_SOCKET` / `127.0.0.1:5037` using raw `TcpStream` (`host:devices-l`, `shell,v2` with strict exit-packet framing & stdin close, `exec:`) — zero `adb` subprocess overhead per command, never replaying mutating commands after dispatch. `phontrol wifi enable --tailscale` selects strictly from `tailscale0` (`100.64.0.0/10`) and reports `adbd` listener exposure honestly; `phontrol doctor` audits endpoint transport security.
 5. **Parallel Phone Fleets (`phontrol fleet`):** Fan out `fleet status`, `fleet macro ./qa.json`, or `fleet exec -- shot out/{serial}.png` across multiple attached phones in parallel with hardware-identity deduplication and shared-output clobber protection.
-6. **Opt-in Stdio MCP Server (`phontrol mcp`):** Zero-token CLI remains the default, while MCP-only clients (Claude Desktop, Cursor, etc.) can point directly at `phontrol mcp` for 20 strictly validated JSON-RPC 2.0 tools (including UI control, SMS/contacts read, and mobile Chrome CDP extraction/eval) in the same binary.
+6. **Opt-in Stdio MCP Server (`phontrol mcp`):** Zero-token CLI remains the default, while MCP-only clients (Claude Desktop, Cursor, etc.) can point directly at `phontrol mcp` for 22 strictly validated JSON-RPC 2.0 tools (including `phontrol_digest`, `phontrol_fill`, UI control, SMS/contacts read, and mobile Chrome CDP extraction/eval) in the same binary.
 
 ## Common Workflows
+
+### Zero-Polling App Monitoring & Fast App Automation (X, TikTok, Social Apps)
+```bash
+# 1-call rollup of new notifications (grouped by app), new SMS, call state, and health alerts
+phontrol digest --since-last --cursor social_loop --pkg com.twitter.android,com.whatsapp
+
+# Or run a zero-token background alert stream (writes 0600 JSONL only when new alerts arrive)
+phontrol digest --follow --interval 15 --out ./phone-alerts.jsonl
+
+# Filter dense feeds down to interactive controls only, then tap + get the diff in 1 turn
+phontrol screen -i
+phontrol tap 1.4 --after
+
+# Fill multi-field forms & submit in 1 turn (fail-closed preflight before typing anything)
+phontrol fill --field "Username=alice" --field "Bio=Building in Rust" --submit "Save" --after
+```
 
 ### Direct Calls, SMS, Contacts & Mobile Chrome Data Gathering
 ```bash
@@ -205,11 +235,11 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.6.0` (Rust) |
+| Surface | Status in `v0.7.0` (Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `screen`, `call status`, `sms list`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating, CDP WebSocket & security flows covered by 17 Rust test suites |
+| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `digest --peek`, `screen -i`, `call status`, `sms list`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating, CDP WebSocket, digest pagination & security flows covered by 18 Rust test suites |
 | **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
 
 *Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
@@ -219,7 +249,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
-<summary><b>All 48 Commands & Exit Codes</b></summary>
+<summary><b>All 50 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
@@ -227,11 +257,13 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `setup [--apk PATH]` | Download (SHA-256 verified) & install optional MIT `u2.apk` for Unicode IME & fast JSON-RPC |
 | `skill <print\|install>` | Print or install the embedded agent `SKILL.md` |
 | `devices` / `status` | List attached ADB devices / inspect foreground app, size, rotation, lock state |
+| `digest [--since-last] [--cursor C] [--peek] [--reset] [--pkg P1,P2] [--redact] [--follow --interval 15 --out PATH]` | 1-call stateful rollup of app notifications, new SMS, call state, and health alerts (+ zero-token JSONL watcher) |
 | `mirror [--bind 127.0.0.1] [--port 8787] [--fps 4] [--grid] [--interactive] [--allow-remote]` | Live loopback MJPEG browser viewer with `[ref]` overlays, coordinates & agent tap ripples |
-| `screen [--diff] [--session S] [--ocr\|--ocr-auto] [--max-elements N\|--all] [--shot PATH]` | Compact UI tree (`[epoch.n]`) + optional OCR + delta diffs |
-| `tap <ref\|x,y> [--long MS] [--double] [--verify/--no-verify] [--strict-bounds]` | Tap or long-press verified ref or coordinates |
-| `hold <ref\|x,y> [--ms 1000] [--verify/--no-verify]` | Dedicated press-and-hold gesture (games, drag handles, hold-to-record) |
-| `tap-text <query> [--exact] [--ocr\|--ocr-fallback] [--index N] [--long MS] [--double]` | Find & tap text in one turn (fail-closed if ambiguous) |
+| `screen [-i\|--interactive] [--diff] [--session S] [--ocr\|--ocr-auto] [--max-elements N\|--all] [--shot PATH]` | Compact UI tree (`[epoch.n]`) + interactive-only filter + optional OCR + delta diffs |
+| `tap <ref\|x,y> [--long MS] [--double] [--verify/--no-verify] [--strict-bounds] [--after]` | Tap or long-press verified ref or coordinates (+ optional inline post-action diff) |
+| `hold <ref\|x,y> [--ms 1000] [--verify/--no-verify] [--after]` | Dedicated press-and-hold gesture (+ optional inline post-action diff) |
+| `tap-text <query> [--exact] [--ocr\|--ocr-fallback] [--index N] [--long MS] [--double] [--after]` | Find & tap text in one turn (+ optional inline post-action diff) |
+| `fill --field "Label=Value" ... [--submit BTN] [--clear] [--allow-ascii-fallback] [--after]` | Preflight-verified multi-field form fill & optional submit in 1 turn |
 | `find-image <template.png> [--threshold 0.85] [--crop X,Y,W,H] [--scales 1.0] [--tap]` | Native Rust coarse-to-fine NCC icon/sprite matcher |
 | `pixel <x,y> [--radius 0] [--expect #RRGGBB] [--tolerance 20]` | Sample pixel RGB/hex and optionally assert expected color (non-zero on mismatch) |
 | `diff-shot <before> <after> [--out diff.png] [--threshold 10] [--crop X,Y,W,H]` | Visual regression diff with pixel stats, `diff_bbox`, and crimson-highlighted PNG |
@@ -244,13 +276,13 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `msg <whatsapp\|telegram> <target> [text]` | Open prefilled WhatsApp (E.164) or Telegram (`tg://resolve`) chats pinned to the app |
 | `browser <open\|tabs\|text\|html\|eval\|cdp>` | Direct real mobile Chrome control & DOM/JS extraction over ADB CDP + loopback CDP bridge |
 | `tunnel <add --allow-wildcard\|list\|remove\|clear>` | Managed `adb reverse --no-rebind` tunnels from phone ports to host dev servers |
-| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (20 strictly validated tools) |
+| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (22 strictly validated tools) |
 | `read-list [--direction down\|up] [--max-screens 5] [--max-items 200]` | Scroll a list and collect overlap-deduplicated items in one call |
 | `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps under one device lock |
 | `macro <start\|status\|stop\|run>` | Record CLI commands to JSON and replay them deterministically with zero LLM turns |
-| `swipe` / `drag` / `scroll` | Touch gestures and directional scrolling |
-| `type <text> [--ref R] [--clear] [--enter] [--allow-ascii-fallback]` | Clipboard-free Unicode/emoji typing via `AdbKeyboard` |
-| `key <home\|back\|enter\|recents\|power\|volup\|voldown\|KEYCODE_*>` | Press hardware/navigation key |
+| `swipe [--after]` / `drag` / `scroll [--after]` | Touch gestures and directional scrolling (+ optional inline post-action diff) |
+| `type <text> [--ref R] [--clear] [--enter] [--allow-ascii-fallback] [--after]` | Clipboard-free Unicode/emoji typing via `AdbKeyboard` (+ optional inline post-action diff) |
+| `key <home\|back\|enter\|recents\|power\|volup\|voldown\|KEYCODE_*> [--after]` | Press hardware/navigation key (+ optional inline post-action diff) |
 | `open <uri> [--mime M] [--pkg P]` | Open URL, deep link, or `content://` URI via `ACTION_VIEW` |
 | `share [file] [--to PKG] [--text S] [--mime M]` | Push via MediaStore and share media/text straight into an app (`ACTION_SEND`) |
 | `popup dismiss [--policy allow\|deny\|dismiss] [--max 3] [--dry-run]` | Safely dismiss Android permission controllers and modal nag dialogs |

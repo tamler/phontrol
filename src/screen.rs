@@ -370,6 +370,12 @@ pub fn parse_hierarchy_xml(xml_text: &str) -> (i32, String, Vec<Element>, Vec<Re
                 if clickable {
                     states.push("clickable".to_string());
                 }
+                if long_clickable {
+                    states.push("long-clickable".to_string());
+                }
+                if checkable {
+                    states.push("checkable".to_string());
+                }
                 if password {
                     states.push("password".to_string());
                 }
@@ -597,6 +603,22 @@ pub fn compute_diff_lines(
     } else {
         ("diff".to_string(), changes)
     }
+}
+
+/// Returns true if an element is directly interactive (button, input, toggle, clickable, editable, scrollable).
+pub fn is_interactive_element(el: &Element) -> bool {
+    if matches!(
+        el.role.as_str(),
+        "button" | "input" | "switch" | "checkbox" | "tab" | "link" | "toggle"
+    ) {
+        return true;
+    }
+    el.states.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "clickable" | "editable" | "checkable" | "long-clickable" | "scrollable"
+        )
+    })
 }
 
 pub fn render_full_text(

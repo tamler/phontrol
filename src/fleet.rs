@@ -379,13 +379,25 @@ fn validate_fleet_exec_args(sub_args: &[String], multi_device: bool) -> Result<(
             ));
         }
         Commands::Mcp
-        | Commands::Mirror { .. }
+        | Commands::Mirror(_)
         | Commands::Browser {
             sub: BrowserCmd::Cdp { .. },
         } => {
             return Err(PhontrolError::validation(
                 "unsupported_fleet_command",
-                "Cannot run long-lived interactive server (`mirror`/`mcp`/`browser cdp`) inside `fleet exec`.",
+                "Cannot run long-lived interactive server/daemon (`mirror`/`mcp`/`browser cdp`/`digest --follow`) inside `fleet exec`.",
+            ));
+        }
+        Commands::Digest(d) if d.follow => {
+            return Err(PhontrolError::validation(
+                "unsupported_fleet_command",
+                "Cannot run long-lived interactive server/daemon (`mirror`/`mcp`/`browser cdp`/`digest --follow`) inside `fleet exec`.",
+            ));
+        }
+        Commands::Digest(d) if d.out.is_some() => {
+            return Err(PhontrolError::validation(
+                "out_requires_follow",
+                "`--out` is only supported together with `--follow` (which cannot run inside `fleet exec`).",
             ));
         }
         _ => {}
@@ -393,10 +405,10 @@ fn validate_fleet_exec_args(sub_args: &[String], multi_device: bool) -> Result<(
 
     if multi_device {
         let host_out_path: Option<String> = match &parsed.command {
-            Commands::Shot { out_path, .. } => Some(out_path.to_string_lossy().to_string()),
+            Commands::Shot(a) => Some(a.out_path.to_string_lossy().to_string()),
             Commands::Pull { local_path, .. } => Some(local_path.to_string_lossy().to_string()),
-            Commands::Dashcam { out_dir, .. } => Some(out_dir.to_string_lossy().to_string()),
-            Commands::Screen { shot: Some(p), .. } => Some(p.to_string_lossy().to_string()),
+            Commands::Dashcam(a) => Some(a.out_dir.to_string_lossy().to_string()),
+            Commands::Screen(a) => a.shot.as_ref().map(|p| p.to_string_lossy().to_string()),
             Commands::DiffShot { out: Some(p), .. } => Some(p.to_string_lossy().to_string()),
             Commands::Record {
                 sub: RecordCmd::Start { out_path, .. },
@@ -566,7 +578,7 @@ pub fn run_fleet_exec(
         .filter(|r| r["ok"].as_bool() != Some(true))
         .count();
     let report = json!({
-        "command": sub_args,
+        "command": sanitize_fleet_command_args(sub_args),
         "total": devices.len(),
         "succeeded": devices.len() - failed,
         "failed": failed,
@@ -574,4 +586,32 @@ pub fn run_fleet_exec(
         "devices": devices,
     });
     Ok((report, first_err))
+}
+
+/// Redact sensitive `--field Label=Value` values in fleet JSON reports.
+pub fn sanitize_fleet_command_args(sub_args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(sub_args.len());
+    let mut redact_next = false;
+    for arg in sub_args {
+        if redact_next {
+            let masked = match arg.split_once('=') {
+                Some((k, _)) => format!("{k}=<redacted>"),
+                None => "<redacted>".to_string(),
+            };
+            out.push(masked);
+            redact_next = false;
+        } else if arg == "--field" {
+            out.push(arg.clone());
+            redact_next = true;
+        } else if let Some(rest) = arg.strip_prefix("--field=") {
+            let masked = match rest.split_once('=') {
+                Some((k, _)) => format!("--field={k}=<redacted>"),
+                None => "--field=<redacted>".to_string(),
+            };
+            out.push(masked);
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
 }

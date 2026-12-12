@@ -17,20 +17,24 @@ Use `phontrol` to operate dedicated Android phones from the shell. It has no int
    phontrol setup               # one-time SHA-256 verified install of optional Unicode IME & u2 server
    phontrol status
    phontrol screen              # compact [epoch.n] role "label" @x,y list
+   phontrol screen -i           # interactive controls only (cuts dense social feed tokens)
    phontrol screen --ocr-auto   # auto-runs local OCR on sparse/game screens
    ```
 2. Act using refs (`1.4`), text (`tap-text`), icons (`find-image`), or coordinates (`360,780`):
    ```bash
-   phontrol tap 1.4                          # fail-closed verification before tapping
+   phontrol tap 1.4 --after                  # verified tap + inline post-action screen diff in 1 turn
    phontrol tap-text "Post" --ocr-fallback   # find & tap in one turn (use --index N if ambiguous)
+   phontrol fill --field "User=a" --field "Pass=b" --submit "Sign In" --after  # 1-turn atomic form fill
    phontrol hold 360,780 --ms 1500           # press-and-hold (games, menus, hold-to-record)
    phontrol find-image ./play_icon.png --tap # native Rust template match & tap for icon-only UIs
    phontrol type "caption #fyp 🔥" --ref 1.8 --enter
-   phontrol scroll down
+   phontrol scroll down --after
    phontrol key back
    ```
-3. Save turns with diffs, zero-token watchers, batching, and waits:
+3. Save turns with stateful digests, diffs, zero-token watchers, batching, and waits:
    ```bash
+   phontrol digest --since-last --cursor loop1                 # 1-call rollup: app notifs, new SMS, call, health
+   phontrol digest --follow --interval 15 --out alerts.jsonl   # zero-token background JSONL alert stream (0600)
    phontrol screen --diff                                      # emits only +/-/~ changes or "no change"
    phontrol read-list --max-screens 5                          # scroll & deduplicate a list/feed in one call
    phontrol popup dismiss --policy allow                       # safely dismiss permission sheets & nag modals

@@ -2,6 +2,23 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.7.0] - 2026-12-12
+
+### Added — Agent Context & Turn-Saver Release
+- **1-Call Stateful Alert & Info Rollup (`phontrol digest`, `src/digest.rs`):**
+  - Combines app notifications (grouped `by_app`), new SMS (ascending `_id` pagination scoped by Android user ID), call state, and device health alerts (`low_battery`, `high_temp`, `network_offline`, `call_ringing`, `screen_locked`) into one compact call.
+  - Stateful cursor (`--since-last`, `--cursor <name>`, `--peek`, `--reset`, `--pkg pkg1,pkg2`, `--redact`, `--max-items`, `--no-sms`): emits `no new updates (bat=... wifi=... call=...)` when idle, checkpoints only delivered items (`notifications_more_pending` / `sms_more_pending`), tracks active-set transitions on full un-truncated notification fields, preserves per-probe health state on partial failures, and fails closed on corrupt cursor files unless `--reset` is passed.
+  - Zero-token background watcher (`--follow --interval <sec> [--duration <sec>] [--out <path.jsonl>]`): enforces regular-file `0600` permissions on the open descriptor, commits cursors strictly after durable sink write+flush, and returns an error if all polls fail.
+- **Interactive-Only Screen Filter (`phontrol screen --interactive` / `-i`):**
+  - Preserves `long-clickable` and `checkable` states in XML parsing, filters noisy feeds down to interactive controls while retaining full-tree `[epoch.n]` ref numbers, omits static OCR boxes in interactive mode, and safely resets diff baselines across mode switches.
+- **1-Turn Atomic Form Filler (`phontrol fill`):**
+  - Preflight-matches every `--field "Label=Value"` input (by label, hint, or resource-id tail) and exact `--submit` button identity before mutating anything; activates `AdbKeyboard` once per form, re-resolves live bounds and focus after taps, never echoes field values in error messages or `fleet exec` JSON reports, rejects execution while macro recording is active, and reports completed field names on partial failure.
+- **Inline Post-Action Diff (`--after [--after-ms 350] [--session S]`):**
+  - Added to `tap`, `hold`, `tap-text`, `type`, `scroll`, `swipe`, `key`, and `fill`. Preserves the session's `interactive_only` and `max_elements` baseline settings, strips redundant `elements`/`ocr` arrays on `diff`/`no_change`, and always returns `action_completed: true` + `after_error` if observation fails so callers never retry blindly.
+- **MCP, CLI & CI Polish:**
+  - Expanded `phontrol mcp` to 22 strictly validated tools (`phontrol_digest`, `phontrol_fill`, and `interactive` on `phontrol_screen`) with unified upfront validation.
+  - Boxed large CLI subcommand arg structs to shrink debug stack usage, switched `src/browser.rs` SHA-1 loop to `as_chunks::<64>().0` for Rust 1.100 Clippy cleanliness, and removed redundant `package.homepage` from `Cargo.toml`.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added — Direct Phone Comms & Real Mobile Chrome CDP Bridge

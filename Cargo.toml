@@ -1,12 +1,11 @@
 [package]
 name = "phontrol"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Unattended, context-efficient Android phone control CLI for AI agents, game testing, and automation."
 license = "Apache-2.0"
 repository = "https://github.com/tamler/phontrol"
-homepage = "https://github.com/tamler/phontrol"
 readme = "README.md"
 keywords = ["android", "adb", "automation", "cli", "ai-agents"]
 categories = ["command-line-utilities", "development-tools::testing"]

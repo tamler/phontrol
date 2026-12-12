@@ -17,8 +17,12 @@ use crate::comms::{
 use crate::conditions::{battery_reset, battery_set, battery_status, net_set, net_status};
 use crate::dashcam::{DashcamConfig, run_dashcam};
 use crate::diagnostics::{fetch_package_logs, fetch_vitals};
+use crate::digest::{
+    DigestOptions, format_digest_text, parse_pkg_filters, run_digest, run_digest_follow,
+    validate_digest_options,
+};
 use crate::doctor::run_doctor;
-use crate::driver::PhoneDriver;
+use crate::driver::{PhoneDriver, parse_field_assignment_at};
 use crate::errors::{EXIT_ERROR, EXIT_OK, PhontrolError, Result};
 use crate::fleet::{resolve_fleet_serials, run_fleet_exec, run_fleet_macro, run_fleet_status};
 use crate::intents::share_content;
@@ -88,25 +92,8 @@ pub enum Commands {
         #[command(subcommand)]
         sub: SkillCmd,
     },
-    /// Capture compact [epoch.n] UI tree (+ optional OCR and delta diffs).
-    Screen {
-        #[arg(long)]
-        diff: bool,
-        #[arg(long, default_value = "default")]
-        session: String,
-        #[arg(long)]
-        ocr: bool,
-        #[arg(long)]
-        ocr_auto: bool,
-        #[arg(long, default_value_t = 120)]
-        max_elements: usize,
-        #[arg(long)]
-        all: bool,
-        #[arg(long)]
-        strict_capture: bool,
-        #[arg(long)]
-        shot: Option<PathBuf>,
-    },
+    /// Capture compact [epoch.n] UI tree (+ optional OCR, interactive filter, and delta diffs).
+    Screen(Box<ScreenArgs>),
     /// Tap a verified ref (<epoch>.<n>) or coordinates (x,y).
     Tap {
         target: String,
@@ -118,6 +105,13 @@ pub enum Commands {
         no_verify: bool,
         #[arg(long)]
         strict_bounds: bool,
+        /// Capture an inline post-action screen diff in the same turn.
+        #[arg(long)]
+        after: bool,
+        #[arg(long, default_value_t = 350)]
+        after_ms: u64,
+        #[arg(long, default_value = "default")]
+        session: String,
     },
     /// Press and hold a ref (<epoch>.<n>) or coordinates (x,y).
     Hold {
@@ -128,24 +122,19 @@ pub enum Commands {
         no_verify: bool,
         #[arg(long)]
         strict_bounds: bool,
+        /// Capture an inline post-action screen diff in the same turn.
+        #[arg(long)]
+        after: bool,
+        #[arg(long, default_value_t = 350)]
+        after_ms: u64,
+        #[arg(long, default_value = "default")]
+        session: String,
     },
     /// Find text in UI tree (or OCR) and tap it in a single turn.
     #[command(name = "tap-text")]
-    TapText {
-        query: String,
-        #[arg(long)]
-        exact: bool,
-        #[arg(long)]
-        ocr: bool,
-        #[arg(long)]
-        ocr_fallback: bool,
-        #[arg(long)]
-        index: Option<usize>,
-        #[arg(long = "long")]
-        long_ms: Option<u32>,
-        #[arg(long)]
-        double: bool,
-    },
+    TapText(Box<TapTextArgs>),
+    /// Fill multiple labeled form inputs in 1 turn with upfront preflight matching and optional submit.
+    Fill(Box<FillArgs>),
     /// Locate an icon or sprite template PNG on the current screen (and optionally tap it).
     #[command(name = "find-image")]
     FindImage {
@@ -191,6 +180,13 @@ pub enum Commands {
         end: String,
         #[arg(long = "ms", default_value_t = 300)]
         duration_ms: u32,
+        /// Capture an inline post-action screen diff in the same turn.
+        #[arg(long)]
+        after: bool,
+        #[arg(long, default_value_t = 350)]
+        after_ms: u64,
+        #[arg(long, default_value = "default")]
+        session: String,
     },
     /// Drag smoothly from x1,y1 to x2,y2.
     Drag {
@@ -207,6 +203,13 @@ pub enum Commands {
         distance: f64,
         #[arg(long = "ms", default_value_t = 350)]
         duration_ms: u32,
+        /// Capture an inline post-action screen diff in the same turn.
+        #[arg(long)]
+        after: bool,
+        #[arg(long, default_value_t = 350)]
+        after_ms: u64,
+        #[arg(long, default_value = "default")]
+        session: String,
     },
     /// Type full Unicode/emoji text via AdbKeyboard without touching clipboard.
     Type {
@@ -221,9 +224,25 @@ pub enum Commands {
         no_verify: bool,
         #[arg(long)]
         allow_ascii_fallback: bool,
+        /// Capture an inline post-action screen diff in the same turn.
+        #[arg(long)]
+        after: bool,
+        #[arg(long, default_value_t = 350)]
+        after_ms: u64,
+        #[arg(long, default_value = "default")]
+        session: String,
     },
     /// Press a hardware/navigation key (home, back, enter, recents, power, volup, voldown, KEYCODE_*).
-    Key { key_name: String },
+    Key {
+        key_name: String,
+        /// Capture an inline post-action screen diff in the same turn.
+        #[arg(long)]
+        after: bool,
+        #[arg(long, default_value_t = 350)]
+        after_ms: u64,
+        #[arg(long, default_value = "default")]
+        session: String,
+    },
     /// Open a URL, deep link, or content:// URI via ACTION_VIEW.
     Open {
         uri: String,
@@ -233,21 +252,7 @@ pub enum Commands {
         pkg: Option<String>,
     },
     /// Push media (if provided) and share file/text directly to an app via ACTION_SEND.
-    Share {
-        file_path: Option<PathBuf>,
-        #[arg(long = "to")]
-        to_pkg: Option<String>,
-        #[arg(long)]
-        text: Option<String>,
-        #[arg(long)]
-        mime: Option<String>,
-        #[arg(long)]
-        remote: Option<String>,
-        #[arg(long)]
-        no_overwrite: bool,
-        #[arg(long, default_value_t = 6.0)]
-        index_timeout: f64,
-    },
+    Share(Box<ShareArgs>),
     /// Detect and safely dismiss Android permission dialogs and nag modals.
     Popup {
         #[command(subcommand)]
@@ -271,54 +276,9 @@ pub enum Commands {
         max_digits: usize,
     },
     /// Wait until device UI or video frame satisfies all given predicates.
-    Wait {
-        #[arg(long)]
-        text: Option<String>,
-        #[arg(long)]
-        gone: Option<String>,
-        #[arg(long)]
-        pkg: Option<String>,
-        #[arg(long)]
-        settle: bool,
-        #[arg(long)]
-        stable_frame: bool,
-        #[arg(long)]
-        change: bool,
-        #[arg(long)]
-        crop: Option<String>,
-        #[arg(long)]
-        ocr: bool,
-        #[arg(long)]
-        allow_blank: bool,
-        #[arg(long, default_value_t = 3)]
-        samples: usize,
-        #[arg(long, default_value_t = 1.5)]
-        threshold: f64,
-        #[arg(long, default_value_t = 0.3)]
-        interval: f64,
-        #[arg(long, default_value_t = 30.0)]
-        timeout: f64,
-    },
+    Wait(Box<WaitArgs>),
     /// Capture a screenshot with optional Set-of-Mark annotations, coordinate grid, and crop.
-    Shot {
-        out_path: PathBuf,
-        #[arg(long, default_value_t = 1280)]
-        max_dim: u32,
-        #[arg(long, default_value_t = 80)]
-        quality: u8,
-        #[arg(long)]
-        raw: bool,
-        #[arg(long)]
-        annotate: bool,
-        #[arg(long)]
-        ocr: bool,
-        #[arg(long)]
-        grid: bool,
-        #[arg(long, default_value_t = 200)]
-        grid_step: u32,
-        #[arg(long)]
-        crop: Option<String>,
-    },
+    Shot(Box<ShotArgs>),
     /// Run local OCR (macOS Vision or Tesseract fallback) on any local PNG/JPG image.
     Ocr { image_path: PathBuf },
     /// Push a local file onto the device (use --gallery to index into MediaStore).
@@ -351,6 +311,8 @@ pub enum Commands {
         #[arg(long)]
         redact: bool,
     },
+    /// 1-call stateful rollup of app notifications, new SMS, call state, and health alerts (+ zero-token --follow).
+    Digest(Box<DigestArgs>),
     /// Explicit opt-in clipboard get/set.
     Clipboard {
         #[command(subcommand)]
@@ -425,29 +387,7 @@ pub enum Commands {
         sub: StateCmd,
     },
     /// Live local browser MJPEG mirror with [ref] overlays, coordinates, and live agent tap ripples.
-    Mirror {
-        #[arg(long, default_value = "127.0.0.1")]
-        bind: String,
-        #[arg(long, default_value_t = 8787)]
-        port: u16,
-        #[arg(long, default_value_t = 4)]
-        fps: u32,
-        #[arg(long, default_value_t = 900)]
-        max_dim: u32,
-        #[arg(long, default_value_t = 75)]
-        quality: u8,
-        #[arg(long)]
-        grid: bool,
-        #[arg(long, default_value_t = 200)]
-        grid_step: u32,
-        #[arg(long)]
-        interactive: bool,
-        /// Explicit opt-in to bind mirror to a non-loopback address (unencrypted HTTP).
-        #[arg(long)]
-        allow_remote: bool,
-        #[arg(long)]
-        duration: Option<f64>,
-    },
+    Mirror(Box<MirrorArgs>),
     /// Sample pixel RGB/hex at coordinates (x,y) and optionally assert an expected #RRGGBB color.
     Pixel {
         coord: String,
@@ -471,52 +411,9 @@ pub enum Commands {
         crop: Option<String>,
     },
     /// Zero-token reactive watcher: monitor for image, text, or pixel color and run an instant action.
-    Watch {
-        #[arg(long)]
-        on_image: Option<PathBuf>,
-        #[arg(long)]
-        on_text: Option<String>,
-        #[arg(long)]
-        on_color: Option<String>,
-        #[arg(long)]
-        ocr: bool,
-        #[arg(long)]
-        crop: Option<String>,
-        #[arg(long, default_value = "1.0")]
-        scales: String,
-        #[arg(long, default_value_t = 0.85)]
-        threshold: f64,
-        #[arg(long, default_value_t = 20.0)]
-        tolerance: f64,
-        #[arg(long = "then", default_value = "none")]
-        then_action: String,
-        #[arg(long, default_value_t = 0.5)]
-        interval: f64,
-        #[arg(long, default_value_t = 1.0)]
-        cooldown: f64,
-        #[arg(long, default_value_t = 1)]
-        max_triggers: usize,
-        #[arg(long, default_value_t = 60.0)]
-        timeout: f64,
-    },
+    Watch(Box<WatchArgs>),
     /// Rolling in-memory frame + crash/ANR dashcam capture (works on Unity/Godot/Vulkan games).
-    Dashcam {
-        out_dir: PathBuf,
-        #[arg(long)]
-        pkg: Option<String>,
-        #[arg(long, default_value_t = 30.0)]
-        buffer_secs: f64,
-        #[arg(long, default_value_t = 60.0)]
-        duration: f64,
-        #[arg(long, default_value_t = 2.0)]
-        fps: f64,
-        #[arg(long, default_value_t = 720)]
-        max_dim: u32,
-        #[arg(long, default_value_t = 75)]
-        quality: u8,
-        #[arg(long)]
-        stop_on_crash: bool,
-    },
+    Dashcam(Box<DashcamArgs>),
     /// Parallel multi-phone fleet control across attached Android devices.
     Fleet {
         #[command(subcommand)]
@@ -559,6 +456,257 @@ pub enum Commands {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct ScreenArgs {
+    #[arg(long)]
+    pub diff: bool,
+    #[arg(long, default_value = "default")]
+    pub session: String,
+    #[arg(long)]
+    pub ocr: bool,
+    #[arg(long)]
+    pub ocr_auto: bool,
+    #[arg(long, default_value_t = 120)]
+    pub max_elements: usize,
+    #[arg(long)]
+    pub all: bool,
+    /// Show only interactive controls (clickable/editable/checkable/scrollable) to cut feed tokens.
+    #[arg(short = 'i', long)]
+    pub interactive: bool,
+    #[arg(long)]
+    pub strict_capture: bool,
+    #[arg(long)]
+    pub shot: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct TapTextArgs {
+    pub query: String,
+    #[arg(long)]
+    pub exact: bool,
+    #[arg(long)]
+    pub ocr: bool,
+    #[arg(long)]
+    pub ocr_fallback: bool,
+    #[arg(long)]
+    pub index: Option<usize>,
+    #[arg(long = "long")]
+    pub long_ms: Option<u32>,
+    #[arg(long)]
+    pub double: bool,
+    /// Capture an inline post-action screen diff in the same turn.
+    #[arg(long)]
+    pub after: bool,
+    #[arg(long, default_value_t = 350)]
+    pub after_ms: u64,
+    #[arg(long, default_value = "default")]
+    pub session: String,
+}
+
+#[derive(Args, Debug)]
+pub struct FillArgs {
+    /// Repeatable `Label=Value` assignment matched against input label, hint, or resource-id tail.
+    #[arg(long = "field", required = true)]
+    pub fields: Vec<String>,
+    /// Optional clickable submit button label to tap after all fields are filled.
+    #[arg(long)]
+    pub submit: Option<String>,
+    /// Clear each field before typing.
+    #[arg(long)]
+    pub clear: bool,
+    #[arg(long)]
+    pub allow_ascii_fallback: bool,
+    /// Capture an inline post-action screen diff in the same turn.
+    #[arg(long)]
+    pub after: bool,
+    #[arg(long, default_value_t = 350)]
+    pub after_ms: u64,
+    #[arg(long, default_value = "default")]
+    pub session: String,
+}
+
+#[derive(Args, Debug)]
+pub struct ShareArgs {
+    pub file_path: Option<PathBuf>,
+    #[arg(long = "to")]
+    pub to_pkg: Option<String>,
+    #[arg(long)]
+    pub text: Option<String>,
+    #[arg(long)]
+    pub mime: Option<String>,
+    #[arg(long)]
+    pub remote: Option<String>,
+    #[arg(long)]
+    pub no_overwrite: bool,
+    #[arg(long, default_value_t = 6.0)]
+    pub index_timeout: f64,
+}
+
+#[derive(Args, Debug)]
+pub struct WaitArgs {
+    #[arg(long)]
+    pub text: Option<String>,
+    #[arg(long)]
+    pub gone: Option<String>,
+    #[arg(long)]
+    pub pkg: Option<String>,
+    #[arg(long)]
+    pub settle: bool,
+    #[arg(long)]
+    pub stable_frame: bool,
+    #[arg(long)]
+    pub change: bool,
+    #[arg(long)]
+    pub crop: Option<String>,
+    #[arg(long)]
+    pub ocr: bool,
+    #[arg(long)]
+    pub allow_blank: bool,
+    #[arg(long, default_value_t = 3)]
+    pub samples: usize,
+    #[arg(long, default_value_t = 1.5)]
+    pub threshold: f64,
+    #[arg(long, default_value_t = 0.3)]
+    pub interval: f64,
+    #[arg(long, default_value_t = 30.0)]
+    pub timeout: f64,
+}
+
+#[derive(Args, Debug)]
+pub struct ShotArgs {
+    pub out_path: PathBuf,
+    #[arg(long, default_value_t = 1280)]
+    pub max_dim: u32,
+    #[arg(long, default_value_t = 80)]
+    pub quality: u8,
+    #[arg(long)]
+    pub raw: bool,
+    #[arg(long)]
+    pub annotate: bool,
+    #[arg(long)]
+    pub ocr: bool,
+    #[arg(long)]
+    pub grid: bool,
+    #[arg(long, default_value_t = 200)]
+    pub grid_step: u32,
+    #[arg(long)]
+    pub crop: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DigestArgs {
+    /// Return only updates since the last cursor checkpoint.
+    #[arg(long)]
+    pub since_last: bool,
+    /// Named cursor for independent agent polling loops.
+    #[arg(long, default_value = "default")]
+    pub cursor: String,
+    /// Read without advancing the cursor.
+    #[arg(long)]
+    pub peek: bool,
+    /// Clear the cursor before collecting.
+    #[arg(long)]
+    pub reset: bool,
+    /// Comma-separated package filter (e.g. com.twitter.android,com.whatsapp).
+    #[arg(long)]
+    pub pkg: Option<String>,
+    /// Redact notification and SMS bodies while preserving dedup fingerprints.
+    #[arg(long)]
+    pub redact: bool,
+    /// Maximum notifications / SMS items returned per call (1..=100).
+    #[arg(long, default_value_t = 50)]
+    pub max_items: usize,
+    /// Skip querying the Android SMS provider.
+    #[arg(long)]
+    pub no_sms: bool,
+    /// Poll continuously and emit/append only when new updates arrive (zero-token watcher).
+    #[arg(long)]
+    pub follow: bool,
+    /// Poll interval in seconds for --follow (0.2..=3600).
+    #[arg(long, default_value_t = 15.0)]
+    pub interval: f64,
+    /// Optional max duration in seconds for --follow.
+    #[arg(long)]
+    pub duration: Option<f64>,
+    /// Append JSONL digest events to a file (0600 permissions; requires --follow).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct MirrorArgs {
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: String,
+    #[arg(long, default_value_t = 8787)]
+    pub port: u16,
+    #[arg(long, default_value_t = 4)]
+    pub fps: u32,
+    #[arg(long, default_value_t = 900)]
+    pub max_dim: u32,
+    #[arg(long, default_value_t = 75)]
+    pub quality: u8,
+    #[arg(long)]
+    pub grid: bool,
+    #[arg(long, default_value_t = 200)]
+    pub grid_step: u32,
+    #[arg(long)]
+    pub interactive: bool,
+    /// Explicit opt-in to bind mirror to a non-loopback address (unencrypted HTTP).
+    #[arg(long)]
+    pub allow_remote: bool,
+    #[arg(long)]
+    pub duration: Option<f64>,
+}
+
+#[derive(Args, Debug)]
+pub struct WatchArgs {
+    #[arg(long)]
+    pub on_image: Option<PathBuf>,
+    #[arg(long)]
+    pub on_text: Option<String>,
+    #[arg(long)]
+    pub on_color: Option<String>,
+    #[arg(long)]
+    pub ocr: bool,
+    #[arg(long)]
+    pub crop: Option<String>,
+    #[arg(long, default_value = "1.0")]
+    pub scales: String,
+    #[arg(long, default_value_t = 0.85)]
+    pub threshold: f64,
+    #[arg(long, default_value_t = 20.0)]
+    pub tolerance: f64,
+    #[arg(long = "then", default_value = "none")]
+    pub then_action: String,
+    #[arg(long, default_value_t = 0.5)]
+    pub interval: f64,
+    #[arg(long, default_value_t = 1.0)]
+    pub cooldown: f64,
+    #[arg(long, default_value_t = 1)]
+    pub max_triggers: usize,
+    #[arg(long, default_value_t = 60.0)]
+    pub timeout: f64,
+}
+
+#[derive(Args, Debug)]
+pub struct DashcamArgs {
+    pub out_dir: PathBuf,
+    #[arg(long)]
+    pub pkg: Option<String>,
+    #[arg(long, default_value_t = 30.0)]
+    pub buffer_secs: f64,
+    #[arg(long, default_value_t = 60.0)]
+    pub duration: f64,
+    #[arg(long, default_value_t = 2.0)]
+    pub fps: f64,
+    #[arg(long, default_value_t = 720)]
+    pub max_dim: u32,
+    #[arg(long, default_value_t = 75)]
+    pub quality: u8,
+    #[arg(long)]
+    pub stop_on_crash: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1005,10 +1153,11 @@ fn command_label(cmd: &Commands) -> &'static str {
             SkillCmd::Print => "skill.print",
             SkillCmd::Install { .. } => "skill.install",
         },
-        Commands::Screen { .. } => "screen",
+        Commands::Screen(_) => "screen",
         Commands::Tap { .. } => "tap",
         Commands::Hold { .. } => "hold",
-        Commands::TapText { .. } => "tap-text",
+        Commands::TapText(_) => "tap-text",
+        Commands::Fill(_) => "fill",
         Commands::FindImage { .. } => "find-image",
         Commands::ReadList { .. } => "read-list",
         Commands::Batch { .. } => "batch",
@@ -1024,11 +1173,11 @@ fn command_label(cmd: &Commands) -> &'static str {
         Commands::Type { .. } => "type",
         Commands::Key { .. } => "key",
         Commands::Open { .. } => "open",
-        Commands::Share { .. } => "share",
+        Commands::Share(_) => "share",
         Commands::Popup { .. } => "popup.dismiss",
         Commands::Otp { .. } => "otp",
-        Commands::Wait { .. } => "wait",
-        Commands::Shot { .. } => "shot",
+        Commands::Wait(_) => "wait",
+        Commands::Shot(_) => "shot",
         Commands::Ocr { .. } => "ocr",
         Commands::Push { .. } => "push",
         Commands::Pull { .. } => "pull",
@@ -1042,6 +1191,7 @@ fn command_label(cmd: &Commands) -> &'static str {
             AppCmd::Current => "app.current",
         },
         Commands::Notifications { .. } => "notifications",
+        Commands::Digest(_) => "digest",
         Commands::Clipboard { sub } => match sub {
             ClipboardCmd::Get => "clipboard.get",
             ClipboardCmd::Set { .. } => "clipboard.set",
@@ -1082,11 +1232,11 @@ fn command_label(cmd: &Commands) -> &'static str {
         },
         Commands::Ime { .. } => "ime.restore",
         Commands::State { .. } => "state.reset",
-        Commands::Mirror { .. } => "mirror",
+        Commands::Mirror(_) => "mirror",
         Commands::Pixel { .. } => "pixel",
         Commands::DiffShot { .. } => "diff-shot",
-        Commands::Watch { .. } => "watch",
-        Commands::Dashcam { .. } => "dashcam",
+        Commands::Watch(_) => "watch",
+        Commands::Dashcam(_) => "dashcam",
         Commands::Fleet { sub } => match sub {
             FleetCmd::Status { .. } => "fleet.status",
             FleetCmd::Macro { .. } => "fleet.macro",
@@ -1129,6 +1279,83 @@ fn command_label(cmd: &Commands) -> &'static str {
         Commands::Mcp => "mcp",
         Commands::Shell { .. } => "shell",
     }
+}
+
+fn validate_after_ms(after: bool, after_ms: u64) -> Result<()> {
+    if after && after_ms > 5000 {
+        return Err(PhontrolError::validation(
+            "invalid_after_ms",
+            "--after-ms must be in 0..=5000.",
+        ));
+    }
+    Ok(())
+}
+
+/// Capture an inline post-action screen diff while preserving the session's existing
+/// `interactive_only` / `max_elements` baseline settings and NEVER hiding a completed action
+/// if observation fails.
+pub fn maybe_attach_after(
+    drv: &PhoneDriver,
+    res: &mut Value,
+    msg: &mut String,
+    after: bool,
+    after_ms: u64,
+    session: &str,
+) -> Result<()> {
+    if !after {
+        return Ok(());
+    }
+    if after_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(after_ms));
+    }
+    let prev = drv
+        .store
+        .peek_refs_readonly()
+        .and_then(|s| s.sessions.get(session).cloned());
+    let interactive_only = prev.as_ref().is_some_and(|b| b.interactive_only);
+    let max_elements = prev.as_ref().map(|b| b.max_elements).unwrap_or(Some(120));
+
+    match drv.capture_screen_with_options(
+        true,
+        session,
+        "off",
+        max_elements,
+        Some(80),
+        false,
+        None,
+        interactive_only,
+    ) {
+        Ok(mut diff) => {
+            if let Some(rendered) = diff["rendered"].as_str()
+                && !rendered.is_empty()
+            {
+                msg.push('\n');
+                msg.push_str(rendered);
+            }
+            // Keep compact delta JSON on diff/no_change instead of embedding the full tree array.
+            if matches!(diff["mode"].as_str(), Some("diff" | "no_change"))
+                && let Some(obj) = diff.as_object_mut()
+            {
+                obj.remove("elements");
+                obj.remove("ocr");
+            }
+            res["action_completed"] = json!(true);
+            res["after"] = diff;
+        }
+        Err(obs_err) => {
+            res["action_completed"] = json!(true);
+            res["after_error"] = json!({
+                "code": obs_err.code,
+                "message": obs_err.message,
+            });
+            msg.push_str(&format!(
+                "\n[after observation failed (action completed — do not retry blindly): {} ({})]",
+                obs_err.code,
+                sanitize_terminal_text(&obs_err.message, false)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn dispatch(cli: &Cli) -> Result<i32> {
@@ -1245,16 +1472,18 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 Ok(EXIT_OK)
             }
         },
-        Commands::Screen {
-            diff,
-            session,
-            ocr,
-            ocr_auto,
-            max_elements,
-            all,
-            strict_capture,
-            shot,
-        } => {
+        Commands::Screen(args) => {
+            let ScreenArgs {
+                diff,
+                session,
+                ocr,
+                ocr_auto,
+                max_elements,
+                all,
+                interactive,
+                strict_capture,
+                shot,
+            } = args.as_ref();
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to)?;
@@ -1265,7 +1494,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             } else {
                 "off"
             };
-            let res = drv.capture_screen(
+            let res = drv.capture_screen_with_options(
                 *diff,
                 session,
                 ocr_mode,
@@ -1273,6 +1502,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 Some(80),
                 *strict_capture,
                 shot.as_deref(),
+                *interactive,
             )?;
             let rendered = res["rendered"].as_str().unwrap_or("").to_string();
             emit_ok(as_json, "screen", res, &rendered, Some(&dev.serial));
@@ -1284,11 +1514,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             double,
             no_verify,
             strict_bounds,
+            after,
+            after_ms,
+            session,
         } => {
+            validate_after_ms(*after, *after_ms)?;
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to)?;
-            let res = drv.tap(target, *long_ms, *double, !no_verify, *strict_bounds)?;
+            let mut res = drv.tap(target, *long_ms, *double, !no_verify, *strict_bounds)?;
             let mut step = json!({ "action": "tap", "target": target });
             if let Some(ms) = long_ms {
                 step["long_ms"] = json!(ms);
@@ -1303,7 +1537,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 step["strict_bounds"] = json!(true);
             }
             macro_record_step(&store, step)?;
-            let msg = format!("tapped {target} @{},{}", res["x"], res["y"]);
+            let mut msg = format!("tapped {target} @{},{}", res["x"], res["y"]);
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
             emit_ok(as_json, "tap", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
@@ -1312,11 +1547,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             duration_ms,
             no_verify,
             strict_bounds,
+            after,
+            after_ms,
+            session,
         } => {
+            validate_after_ms(*after, *after_ms)?;
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to)?;
-            let res = drv.hold(target, *duration_ms, !no_verify, *strict_bounds)?;
+            let mut res = drv.hold(target, *duration_ms, !no_verify, *strict_bounds)?;
             let mut step = json!({ "action": "hold", "target": target, "ms": duration_ms });
             if *no_verify {
                 step["verify"] = json!(false);
@@ -1325,19 +1564,25 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 step["strict_bounds"] = json!(true);
             }
             macro_record_step(&store, step)?;
-            let msg = format!("held {target} @{},{} ({duration_ms}ms)", res["x"], res["y"]);
+            let mut msg = format!("held {target} @{},{} ({duration_ms}ms)", res["x"], res["y"]);
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
             emit_ok(as_json, "hold", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
-        Commands::TapText {
-            query,
-            exact,
-            ocr,
-            ocr_fallback,
-            index,
-            long_ms,
-            double,
-        } => {
+        Commands::TapText(args) => {
+            let TapTextArgs {
+                query,
+                exact,
+                ocr,
+                ocr_fallback,
+                index,
+                long_ms,
+                double,
+                after,
+                after_ms,
+                session,
+            } = args.as_ref();
+            validate_after_ms(*after, *after_ms)?;
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let ocr_mode = if *ocr {
@@ -1348,7 +1593,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 "off"
             };
             let _g = store.lock(lock_to)?;
-            let res = drv.tap_text(query, *exact, ocr_mode, *index, *long_ms, *double)?;
+            let mut res = drv.tap_text(query, *exact, ocr_mode, *index, *long_ms, *double)?;
             let mut step = json!({ "action": "tap_text", "query": query });
             if *exact {
                 step["exact"] = json!(true);
@@ -1369,14 +1614,59 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 step["double"] = json!(true);
             }
             macro_record_step(&store, step)?;
-            let msg = format!(
+            let mut msg = format!(
                 "tapped ({}) {:?} @{},{}",
                 res["source"].as_str().unwrap_or(""),
                 res["matched_label"].as_str().unwrap_or(""),
                 res["x"],
                 res["y"]
             );
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
             emit_ok(as_json, "tap-text", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Fill(args) => {
+            let FillArgs {
+                fields,
+                submit,
+                clear,
+                allow_ascii_fallback,
+                after,
+                after_ms,
+                session,
+            } = args.as_ref();
+            validate_after_ms(*after, *after_ms)?;
+            let parsed_fields: Vec<(String, String)> = fields
+                .iter()
+                .enumerate()
+                .map(|(i, spec)| parse_field_assignment_at(spec, i + 1))
+                .collect::<Result<Vec<_>>>()?;
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            if store.load_macro().is_some() {
+                return Err(PhontrolError::validation(
+                    "macro_fill_unsupported",
+                    "Cannot run `fill` while macro recording is active (prevents omitting steps or writing sensitive form values into macro JSON); stop recording first or use explicit `type` steps.",
+                ));
+            }
+            let mut res = drv.fill_form(
+                &parsed_fields,
+                submit.as_deref(),
+                *clear,
+                *allow_ascii_fallback,
+            )?;
+            let mut msg = if let Some(sub) = res["submitted"]["matched_label"].as_str() {
+                format!(
+                    "filled {} field(s) and tapped {:?}",
+                    res["filled_count"],
+                    sanitize_terminal_text(sub, false)
+                )
+            } else {
+                format!("filled {} field(s)", res["filled_count"])
+            };
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
+            emit_ok(as_json, "fill", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
         Commands::FindImage {
@@ -1646,22 +1936,22 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             start,
             end,
             duration_ms,
+            after,
+            after_ms,
+            session,
         } => {
+            validate_after_ms(*after, *after_ms)?;
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to)?;
-            let res = drv.swipe(start, end, *duration_ms)?;
+            let mut res = drv.swipe(start, end, *duration_ms)?;
             macro_record_step(
                 &store,
                 json!({ "action": "swipe", "start": start, "end": end, "ms": duration_ms }),
             )?;
-            emit_ok(
-                as_json,
-                "swipe",
-                res,
-                &format!("swiped {start} -> {end} ({duration_ms}ms)"),
-                Some(&dev.serial),
-            );
+            let mut msg = format!("swiped {start} -> {end} ({duration_ms}ms)");
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
+            emit_ok(as_json, "swipe", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
         Commands::Drag {
@@ -1690,22 +1980,22 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             direction,
             distance,
             duration_ms,
+            after,
+            after_ms,
+            session,
         } => {
+            validate_after_ms(*after, *after_ms)?;
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to)?;
-            let res = drv.scroll(direction, *distance, *duration_ms)?;
+            let mut res = drv.scroll(direction, *distance, *duration_ms)?;
             macro_record_step(
                 &store,
                 json!({ "action": "scroll", "direction": direction, "distance": distance, "ms": duration_ms }),
             )?;
-            emit_ok(
-                as_json,
-                "scroll",
-                res,
-                &format!("scrolled {direction}"),
-                Some(&dev.serial),
-            );
+            let mut msg = format!("scrolled {direction}");
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
+            emit_ok(as_json, "scroll", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
         Commands::Type {
@@ -1715,11 +2005,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             enter,
             no_verify,
             allow_ascii_fallback,
+            after,
+            after_ms,
+            session,
         } => {
+            validate_after_ms(*after, *after_ms)?;
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to)?;
-            let res = drv.type_text(
+            let mut res = drv.type_text(
                 text,
                 ref_str.as_deref(),
                 *clear,
@@ -1744,21 +2038,29 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 step["allow_ascii_fallback"] = json!(true);
             }
             macro_record_step(&store, step)?;
-            let msg = format!(
+            let mut msg = format!(
                 "typed {} chars ({})",
                 res["chars"],
                 res["method"].as_str().unwrap_or("")
             );
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
             emit_ok(as_json, "type", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
-        Commands::Key { key_name } => {
+        Commands::Key {
+            key_name,
+            after,
+            after_ms,
+            session,
+        } => {
+            validate_after_ms(*after, *after_ms)?;
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to)?;
-            let res = drv.press_key(key_name)?;
+            let mut res = drv.press_key(key_name)?;
             macro_record_step(&store, json!({ "action": "key", "key": key_name }))?;
-            let msg = format!("pressed {}", res["keycode"].as_str().unwrap_or(""));
+            let mut msg = format!("pressed {}", res["keycode"].as_str().unwrap_or(""));
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
             emit_ok(as_json, "key", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
@@ -1783,15 +2085,16 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             );
             Ok(EXIT_OK)
         }
-        Commands::Share {
-            file_path,
-            to_pkg,
-            text,
-            mime,
-            remote,
-            no_overwrite,
-            index_timeout,
-        } => {
+        Commands::Share(args) => {
+            let ShareArgs {
+                file_path,
+                to_pkg,
+                text,
+                mime,
+                remote,
+                no_overwrite,
+                index_timeout,
+            } = args.as_ref();
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let _g = store.lock(lock_to)?;
             let res = share_content(
@@ -1915,21 +2218,22 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             emit_ok(as_json, "otp", res, &code, Some(&dev.serial));
             Ok(EXIT_OK)
         }
-        Commands::Wait {
-            text,
-            gone,
-            pkg,
-            settle,
-            stable_frame,
-            change,
-            crop,
-            ocr,
-            allow_blank,
-            samples,
-            threshold,
-            interval,
-            timeout,
-        } => {
+        Commands::Wait(args) => {
+            let WaitArgs {
+                text,
+                gone,
+                pkg,
+                settle,
+                stable_frame,
+                change,
+                crop,
+                ocr,
+                allow_blank,
+                samples,
+                threshold,
+                interval,
+                timeout,
+            } = args.as_ref();
             let (adb, dev, store) = make_driver(cli, timeout.min(10.0))?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to.min(*timeout))?;
@@ -1991,17 +2295,18 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             emit_ok(as_json, "wait", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
-        Commands::Shot {
-            out_path,
-            max_dim,
-            quality,
-            raw,
-            annotate,
-            ocr,
-            grid,
-            grid_step,
-            crop,
-        } => {
+        Commands::Shot(args) => {
+            let ShotArgs {
+                out_path,
+                max_dim,
+                quality,
+                raw,
+                annotate,
+                ocr,
+                grid,
+                grid_step,
+                crop,
+            } = args.as_ref();
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to)?;
@@ -2259,6 +2564,75 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             };
             emit_ok(as_json, "notifications", res, &text, Some(&dev.serial));
             Ok(EXIT_OK)
+        }
+        Commands::Digest(args) => {
+            let DigestArgs {
+                since_last,
+                cursor,
+                peek,
+                reset,
+                pkg,
+                redact,
+                max_items,
+                no_sms,
+                follow,
+                interval,
+                duration,
+                out,
+            } = args.as_ref();
+            if out.is_some() && !*follow {
+                return Err(PhontrolError::validation(
+                    "out_requires_follow",
+                    "`--out` is only supported together with `--follow` (for a single snapshot use `--json`).",
+                ));
+            }
+            if *follow && *peek {
+                return Err(PhontrolError::validation(
+                    "conflicting_flags",
+                    "Cannot combine `--follow` with `--peek`; follow mode must advance its cursor.",
+                ));
+            }
+            let pkg_filters = parse_pkg_filters(pkg.as_deref())?;
+            let opts = DigestOptions {
+                since_last: *since_last,
+                cursor: cursor.clone(),
+                peek: *peek,
+                reset: *reset,
+                pkg_filters,
+                redact: *redact,
+                max_items: *max_items,
+                include_sms: !*no_sms,
+            };
+            validate_digest_options(&opts)?;
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            if *follow {
+                let summary = run_digest_follow(
+                    &adb,
+                    &dev.serial,
+                    &store,
+                    &opts,
+                    *interval,
+                    *duration,
+                    out.as_deref(),
+                    as_json,
+                    lock_to,
+                )?;
+                if !as_json {
+                    println!(
+                        "digest follow stopped: polls={} failed={} events={} elapsed={}s",
+                        summary["polls"],
+                        summary["failed_polls"],
+                        summary["events_emitted"],
+                        summary["elapsed_sec"]
+                    );
+                }
+                Ok(EXIT_OK)
+            } else {
+                let res = run_digest(&adb, &dev.serial, &store, &opts, lock_to)?;
+                let text = format_digest_text(&res);
+                emit_ok(as_json, "digest", res, &text, Some(&dev.serial));
+                Ok(EXIT_OK)
+            }
         }
         Commands::Clipboard { sub } => match sub {
             ClipboardCmd::Get => {
@@ -2741,18 +3115,19 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 Ok(EXIT_OK)
             }
         },
-        Commands::Mirror {
-            bind,
-            port,
-            fps,
-            max_dim,
-            quality,
-            grid,
-            grid_step,
-            interactive,
-            allow_remote,
-            duration,
-        } => {
+        Commands::Mirror(args) => {
+            let MirrorArgs {
+                bind,
+                port,
+                fps,
+                max_dim,
+                quality,
+                grid,
+                grid_step,
+                interactive,
+                allow_remote,
+                duration,
+            } = args.as_ref();
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let res = run_mirror_server(
                 adb,
@@ -2854,21 +3229,22 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             emit_ok(as_json, "diff-shot", res, &msg, None);
             Ok(EXIT_OK)
         }
-        Commands::Watch {
-            on_image,
-            on_text,
-            on_color,
-            ocr,
-            crop,
-            scales,
-            threshold,
-            tolerance,
-            then_action,
-            interval,
-            cooldown,
-            max_triggers,
-            timeout,
-        } => {
+        Commands::Watch(args) => {
+            let WatchArgs {
+                on_image,
+                on_text,
+                on_color,
+                ocr,
+                crop,
+                scales,
+                threshold,
+                tolerance,
+                then_action,
+                interval,
+                cooldown,
+                max_triggers,
+                timeout,
+            } = args.as_ref();
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store);
             let res = run_watch(
@@ -2896,16 +3272,17 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             emit_ok(as_json, "watch", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
-        Commands::Dashcam {
-            out_dir,
-            pkg,
-            buffer_secs,
-            duration,
-            fps,
-            max_dim,
-            quality,
-            stop_on_crash,
-        } => {
+        Commands::Dashcam(args) => {
+            let DashcamArgs {
+                out_dir,
+                pkg,
+                buffer_secs,
+                duration,
+                fps,
+                max_dim,
+                quality,
+                stop_on_crash,
+            } = args.as_ref();
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store);
             let res = run_dashcam(

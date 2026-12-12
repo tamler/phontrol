@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::adb::{AdbClient, RealAdb};
 use crate::browser::{DEFAULT_CHROME_SOCKET, browser_eval, browser_extract, browser_open};
 use crate::comms::{contacts_list, sms_list};
+use crate::digest::{DigestOptions, parse_pkg_filters, run_digest, validate_digest_options};
 use crate::doctor::run_doctor;
 use crate::driver::PhoneDriver;
 use crate::errors::{PhontrolError, Result};
@@ -30,13 +31,14 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "phontrol_screen",
-            "description": "Capture compact [epoch.n] UI tree with optional delta diff and local OCR.",
+            "description": "Capture compact [epoch.n] UI tree with optional delta diff, interactive-only filter, and local OCR.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "diff": { "type": "boolean" },
                     "session": { "type": "string" },
+                    "interactive": { "type": "boolean" },
                     "ocr": { "type": "boolean" },
                     "ocr_auto": { "type": "boolean" }
                 }
@@ -289,6 +291,43 @@ pub fn mcp_tools_schema() -> Value {
                     "tab": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "phontrol_digest",
+            "description": "1-call stateful rollup of app notifications (grouped by app), new SMS, call state, and device health alerts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "since_last": { "type": "boolean", "default": false },
+                    "cursor": { "type": "string", "default": "default", "minLength": 1, "maxLength": 64 },
+                    "peek": { "type": "boolean", "default": false },
+                    "reset": { "type": "boolean", "default": false },
+                    "pkg": { "type": "string" },
+                    "redact": { "type": "boolean", "default": false },
+                    "max_items": { "type": "integer", "default": 50, "minimum": 1, "maximum": 100 },
+                    "include_sms": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "phontrol_fill",
+            "description": "Fill multiple labeled form inputs in 1 turn with upfront fail-closed preflight matching and optional submit tap.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["fields"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "fields": {
+                        "type": "object",
+                        "minProperties": 1,
+                        "maxProperties": 20,
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "submit": { "type": "string", "minLength": 1 },
+                    "clear": { "type": "boolean", "default": false }
+                }
+            }
         }
     ])
 }
@@ -314,6 +353,8 @@ const KNOWN_TOOLS: &[&str] = &[
     "phontrol_browser_open",
     "phontrol_browser_text",
     "phontrol_browser_eval",
+    "phontrol_digest",
+    "phontrol_fill",
 ];
 
 enum McpCallOutcome {
@@ -458,9 +499,12 @@ fn dispatch_mcp_tool(
         "phontrol_screen" => (|| -> std::result::Result<_, String> {
             let diff = opt_bool(obj, "diff", false)?;
             let session = opt_str(obj, "session")?.unwrap_or("default").to_string();
+            let interactive = opt_bool(obj, "interactive", false)?;
             let ocr = opt_bool(obj, "ocr", false)?;
             let ocr_auto = opt_bool(obj, "ocr_auto", false)?;
-            Ok(json!({ "diff": diff, "session": session, "ocr": ocr, "ocr_auto": ocr_auto }))
+            Ok(
+                json!({ "diff": diff, "session": session, "interactive": interactive, "ocr": ocr, "ocr_auto": ocr_auto }),
+            )
         })(),
         "phontrol_tap" => (|| -> std::result::Result<_, String> {
             let target = req_str(obj, "target")?.to_string();
@@ -605,6 +649,66 @@ fn dispatch_mcp_tool(
             let tab = opt_str(obj, "tab")?.map(ToString::to_string);
             Ok(json!({ "expression": expr, "tab": tab }))
         })(),
+        "phontrol_digest" => (|| -> std::result::Result<_, String> {
+            let since_last = opt_bool(obj, "since_last", false)?;
+            let cursor = opt_str(obj, "cursor")?.unwrap_or("default").to_string();
+            let peek = opt_bool(obj, "peek", false)?;
+            let reset = opt_bool(obj, "reset", false)?;
+            let pkg = opt_str(obj, "pkg")?.map(ToString::to_string);
+            let redact = opt_bool(obj, "redact", false)?;
+            let max_items = opt_usize_range(obj, "max_items", 1, 100)?.unwrap_or(50);
+            let include_sms = opt_bool(obj, "include_sms", true)?;
+            let pkg_filters = parse_pkg_filters(pkg.as_deref()).map_err(|e| e.message)?;
+            let opts = DigestOptions {
+                since_last,
+                cursor: cursor.clone(),
+                peek,
+                reset,
+                pkg_filters,
+                redact,
+                max_items,
+                include_sms,
+            };
+            validate_digest_options(&opts).map_err(|e| e.message)?;
+            Ok(json!({
+                "since_last": since_last,
+                "cursor": cursor,
+                "peek": peek,
+                "reset": reset,
+                "pkg": pkg,
+                "redact": redact,
+                "max_items": max_items,
+                "include_sms": include_sms,
+            }))
+        })(),
+        "phontrol_fill" => {
+            (|| -> std::result::Result<_, String> {
+                let Some(fmap) = obj.get("fields").and_then(Value::as_object) else {
+                    return Err("Parameter `fields` must be a non-empty JSON object of {label: value} strings.".into());
+                };
+                if fmap.is_empty() || fmap.len() > 20 {
+                    return Err("Parameter `fields` must contain between 1 and 20 entries.".into());
+                }
+                let mut pairs = Vec::with_capacity(fmap.len());
+                for (k, val) in fmap {
+                    if k.trim().is_empty() {
+                        return Err("Field key in `fields` cannot be blank.".into());
+                    }
+                    let Some(s) = val.as_str() else {
+                        return Err(format!("Field value for {k:?} must be a string."));
+                    };
+                    pairs.push(json!([k, s]));
+                }
+                let submit = opt_str(obj, "submit")?.map(ToString::to_string);
+                if let Some(ref s) = submit
+                    && s.trim().is_empty()
+                {
+                    return Err("Parameter `submit` cannot be blank.".into());
+                }
+                let clear = opt_bool(obj, "clear", false)?;
+                Ok(json!({ "fields": pairs, "submit": submit, "clear": clear }))
+            })()
+        }
         _ => unreachable!(),
     };
 
@@ -637,6 +741,7 @@ fn dispatch_mcp_tool(
             | "phontrol_sms_list"
             | "phontrol_contacts"
             | "phontrol_browser_text"
+            | "phontrol_digest"
     );
     let _lock = if needs_lock {
         match store.lock(lock_timeout) {
@@ -656,7 +761,7 @@ fn dispatch_mcp_tool(
             } else {
                 "off"
             };
-            drv.capture_screen(
+            drv.capture_screen_with_options(
                 v["diff"].as_bool().unwrap_or(false),
                 v["session"].as_str().unwrap_or("default"),
                 mode,
@@ -664,6 +769,7 @@ fn dispatch_mcp_tool(
                 Some(80),
                 false,
                 None,
+                v["interactive"].as_bool().unwrap_or(false),
             )
         }
         "phontrol_tap" => drv.tap(
@@ -820,6 +926,48 @@ fn dispatch_mcp_tool(
             DEFAULT_CHROME_SOCKET,
             15.0,
         ),
+        "phontrol_digest" => parse_pkg_filters(v["pkg"].as_str()).and_then(|pkg_filters| {
+            let opts = DigestOptions {
+                since_last: v["since_last"].as_bool().unwrap_or(false),
+                cursor: v["cursor"].as_str().unwrap_or("default").to_string(),
+                peek: v["peek"].as_bool().unwrap_or(false),
+                reset: v["reset"].as_bool().unwrap_or(false),
+                pkg_filters,
+                redact: v["redact"].as_bool().unwrap_or(false),
+                max_items: v["max_items"].as_u64().unwrap_or(50) as usize,
+                include_sms: v["include_sms"].as_bool().unwrap_or(true),
+            };
+            run_digest(&adb, &dev.serial, &store, &opts, lock_timeout)
+        }),
+        "phontrol_fill" => {
+            if store.load_macro().is_some() {
+                Err(PhontrolError::validation(
+                    "macro_fill_unsupported",
+                    "Cannot run `phontrol_fill` while macro recording is active.",
+                ))
+            } else {
+                let pairs: Vec<(String, String)> = v["fields"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|pair| {
+                                let a = pair.as_array()?;
+                                Some((
+                                    a.first()?.as_str()?.to_string(),
+                                    a.get(1)?.as_str()?.to_string(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                drv.fill_form(
+                    &pairs,
+                    v["submit"].as_str(),
+                    v["clear"].as_bool().unwrap_or(false),
+                    false,
+                )
+            }
+        }
         _ => unreachable!(),
     };
 

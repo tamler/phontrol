@@ -445,6 +445,80 @@ pub fn sms_list(
     }))
 }
 
+/// Read SMS inbox rows ordered by ascending `_id` (optionally filtered to `_id > after_id`)
+/// for deterministic pagination without skipping older unread rows.
+pub fn sms_list_since(
+    adb: &dyn AdbClient,
+    serial: &str,
+    after_id: Option<i64>,
+    limit: usize,
+) -> Result<Value> {
+    if !(1..=200).contains(&limit) {
+        return Err(PhontrolError::validation(
+            "invalid_limit",
+            "SMS limit must be in 1..=200.",
+        ));
+    }
+    let user_id = resolve_current_user_id(adb, serial)?;
+    let uri = "content://sms/inbox";
+    let cols = ["_id", "address", "date", "type", "read", "body"];
+    let proj = cols.join(":");
+    let cmd = if let Some(min_id) = after_id {
+        format!(
+            "content query --user {user_id} --uri {uri} --projection {proj} --where {} --sort {}",
+            quote_shell_arg(&format!("_id>{min_id}")),
+            quote_shell_arg("_id ASC")
+        )
+    } else {
+        format!(
+            "content query --user {user_id} --uri {uri} --projection {proj} --sort {}",
+            quote_shell_arg("_id ASC")
+        )
+    };
+    let out = adb.shell_raw(serial, &cmd, 12.0, false)?;
+    check_content_query_result(&out, uri)?;
+
+    let mut parsed: Vec<(i64, Value)> = Vec::new();
+    for row in parse_content_query_rows(&out.stdout, &cols) {
+        let Some(id) = row.get("_id").and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
+        if let Some(min_id) = after_id
+            && id <= min_id
+        {
+            continue;
+        }
+        let msg_type = match row.get("type").map(String::as_str) {
+            Some("1") => "received",
+            Some("2") => "sent",
+            Some("3") => "draft",
+            _ => "other",
+        };
+        parsed.push((
+            id,
+            json!({
+                "id": id,
+                "address": row.get("address").cloned().unwrap_or_default(),
+                "date_ms": row.get("date").and_then(|s| s.parse::<i64>().ok()),
+                "type": msg_type,
+                "read": row.get("read").map(String::as_str) == Some("1"),
+                "body": row.get("body").cloned().unwrap_or_default(),
+            }),
+        ));
+    }
+    parsed.sort_by_key(|(id, _)| *id);
+    let more_pending = parsed.len() > limit;
+    let messages: Vec<Value> = parsed.into_iter().take(limit).map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "box": "inbox",
+        "user_id": user_id,
+        "count": messages.len(),
+        "more_pending": more_pending,
+        "messages": messages,
+    }))
+}
+
 fn resolve_default_sms_pkg(adb: &dyn AdbClient, serial: &str, user_id: u32) -> Option<String> {
     let cmd = format!("cmd role get-role-holders --user {user_id} android.app.role.SMS");
     if let Ok(out) = adb.shell_raw(serial, &cmd, 5.0, false)

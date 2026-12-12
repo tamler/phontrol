@@ -1663,7 +1663,7 @@ fn test_v050_mirror_fleet_and_mcp() {
         grid_step: 200,
         interactive: true,
         allow_remote: false,
-        duration_sec: Some(1.0),
+        duration_sec: Some(3.0),
     };
     let srv = std::thread::spawn(move || {
         run_mirror_on_listener(mock, dev, store, cfg, listener, Some(ready_tx))
@@ -2428,4 +2428,615 @@ fn test_v060_browser_cdp_websocket_and_tunnel() {
                 "tcp:3000".to_string(),
             ]
     }));
+}
+
+#[test]
+fn test_v070_digest_interactive_screen_fill_and_after() {
+    use phontrol::cli::maybe_attach_after;
+    use phontrol::digest::{
+        DigestOptions, format_digest_text, parse_pkg_filters, run_digest, run_digest_follow,
+    };
+    use phontrol::driver::parse_field_assignment;
+    use phontrol::fleet::{run_fleet_exec, sanitize_fleet_command_args};
+    use phontrol::mcp::{McpSession, handle_mcp_request};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. Stateful `digest`: grouping by app, SMS delta, health alerts, --peek, --redact, --reset, --follow
+    let notif_dump = Rc::new(RefCell::new(
+        "\
+NotificationRecord(0x1: pkg=com.twitter.android user=UserHandle{0} id=101 tag=null)
+  extras={
+    android.title=String (Alice mentioned you)
+    android.text=String (Check out phontrol!)
+  }
+NotificationRecord(0x2: pkg=com.whatsapp user=UserHandle{0} id=201 tag=null)
+  extras={
+    android.title=String (Bob)
+    android.text=String (See you at 5)
+  }
+"
+        .to_string(),
+    ));
+    let sms_dump = Rc::new(RefCell::new(
+        "Row: 0 _id=10, address=+15550001, date=1700000000000, type=1, read=0, body=Code 123456\n"
+            .to_string(),
+    ));
+    let notif_ref = notif_dump.clone();
+    let sms_ref = sms_dump.clone();
+
+    let adb = MockAdb::new().with_hook(move |args| {
+        let joined = args.join(" ");
+        if joined.contains("dumpsys notification") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: notif_ref.borrow().clone(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("content://sms/inbox") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: sms_ref.borrow().clone(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("dumpsys battery") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "level: 12\nscale: 100\ntemperature: 435\nstatus: 3\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("settings get global wifi_on") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "0\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("settings get global mobile_data") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "0\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("dumpsys telephony.registry") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "mCallState=0\nmVoiceRegState=0(IN_SERVICE)\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        None
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = DeviceStateStore::new(tmp.path().join("dstate"), "hw_digest").unwrap();
+
+    // Reject path-traversal cursor name, empty --pkg filter, and --reset + --peek up front
+    let bad_opts = DigestOptions {
+        cursor: "../evil".into(),
+        ..DigestOptions::default()
+    };
+    assert_eq!(
+        run_digest(&adb, &adb.serial, &store, &bad_opts, 5.0)
+            .unwrap_err()
+            .code,
+        "invalid_cursor"
+    );
+    assert_eq!(
+        parse_pkg_filters(Some(" , ")).unwrap_err().code,
+        "invalid_pkg_filter"
+    );
+    assert_eq!(
+        run_digest(
+            &adb,
+            &adb.serial,
+            &store,
+            &DigestOptions {
+                reset: true,
+                peek: true,
+                ..DigestOptions::default()
+            },
+            5.0,
+        )
+        .unwrap_err()
+        .code,
+        "conflicting_flags"
+    );
+
+    // Pagination test (High #1): max_items=1 delivers 1 notif + 1 SMS without dropping the rest!
+    let page_opts = DigestOptions {
+        since_last: true,
+        cursor: "paged_loop".into(),
+        max_items: 1,
+        ..DigestOptions::default()
+    };
+    let p1 = run_digest(&adb, &adb.serial, &store, &page_opts, 5.0).unwrap();
+    assert_eq!(p1["notifications_count"], 1);
+    assert_eq!(p1["notifications_more_pending"], true);
+    assert_eq!(p1["sms_count"], 1);
+    let p2 = run_digest(&adb, &adb.serial, &store, &page_opts, 5.0).unwrap();
+    assert_eq!(p2["notifications_count"], 1);
+    assert_eq!(p2["notifications_more_pending"], false);
+    assert_eq!(p2["sms_count"], 0);
+    let p3 = run_digest(&adb, &adb.serial, &store, &page_opts, 5.0).unwrap();
+    assert_eq!(p3["has_updates"], false);
+
+    // Corrupt cursor fails closed instead of silently overwriting history
+    let corrupt_path = store.digest_path("corrupt_cur").unwrap();
+    std::fs::write(&corrupt_path, "{broken json").unwrap();
+    assert_eq!(
+        run_digest(
+            &adb,
+            &adb.serial,
+            &store,
+            &DigestOptions {
+                since_last: true,
+                cursor: "corrupt_cur".into(),
+                ..DigestOptions::default()
+            },
+            5.0,
+        )
+        .unwrap_err()
+        .code,
+        "corrupt_cursor"
+    );
+
+    // First rollup: captures both apps, 1 SMS, and 3 health alerts
+    let opts = DigestOptions {
+        since_last: true,
+        cursor: "inbox_loop".into(),
+        ..DigestOptions::default()
+    };
+    let d1 = run_digest(&adb, &adb.serial, &store, &opts, 5.0).unwrap();
+    assert_eq!(d1["has_updates"], true);
+    assert_eq!(d1["notifications_count"], 2);
+    assert_eq!(d1["sms_count"], 1);
+    assert!(d1["by_app"]["com.twitter.android"].is_array());
+    assert!(d1["by_app"]["com.whatsapp"].is_array());
+    let alerts: Vec<&str> = d1["health_alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(alerts.contains(&"low_battery:12%"));
+    assert!(alerts.contains(&"high_temp:43.5C"));
+    assert!(alerts.contains(&"network_offline"));
+
+    // Second call with --since-last returns compact idle summary
+    let d2 = run_digest(&adb, &adb.serial, &store, &opts, 5.0).unwrap();
+    assert_eq!(d2["has_updates"], false);
+    assert_eq!(d2["notifications_count"], 0);
+    assert_eq!(d2["sms_count"], 0);
+    assert_eq!(
+        format_digest_text(&d2),
+        "no new updates (bat=12% wifi=off call=idle)"
+    );
+
+    // Inject 1 new X notification + 1 new SMS; --peek reads them WITHOUT advancing cursor
+    notif_dump.borrow_mut().push_str(
+        "NotificationRecord(0x3: pkg=com.twitter.android user=UserHandle{0} id=102 tag=null)\n  extras={\n    android.title=String (New Reply)\n    android.text=String (Ship v0.7.0!)\n  }\n",
+    );
+    sms_dump.borrow_mut().push_str(
+        "Row: 1 _id=11, address=+15550002, date=1700000005000, type=1, read=0, body=Secret OTP 9999\n",
+    );
+
+    let peek_opts = DigestOptions {
+        peek: true,
+        redact: true,
+        ..opts.clone()
+    };
+    let d_peek = run_digest(&adb, &adb.serial, &store, &peek_opts, 5.0).unwrap();
+    assert_eq!(d_peek["has_updates"], true);
+    assert_eq!(d_peek["cursor_updated"], false);
+    assert_eq!(d_peek["notifications_count"], 1);
+    assert_eq!(d_peek["sms_count"], 1);
+    assert!(
+        d_peek["by_app"]["com.twitter.android"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("<redacted ")
+    );
+    assert!(
+        d_peek["sms"][0]["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("<redacted ")
+    );
+    assert_eq!(d_peek["sms"][0]["address"], "<redacted>");
+
+    // Non-peek call still sees the exact same 1 new notification + 1 new SMS, then advances cursor
+    let d3 = run_digest(&adb, &adb.serial, &store, &opts, 5.0).unwrap();
+    assert_eq!(d3["has_updates"], true);
+    assert_eq!(d3["cursor_updated"], true);
+    assert_eq!(d3["notifications_count"], 1);
+    assert_eq!(d3["sms_count"], 1);
+    assert_eq!(
+        d3["by_app"]["com.twitter.android"][0]["text"],
+        "Ship v0.7.0!"
+    );
+
+    // Package filter + --reset replays only com.whatsapp
+    let reset_opts = DigestOptions {
+        since_last: true,
+        cursor: "inbox_loop".into(),
+        reset: true,
+        pkg_filters: parse_pkg_filters(Some("com.whatsapp")).unwrap(),
+        include_sms: false,
+        ..DigestOptions::default()
+    };
+    let d_reset = run_digest(&adb, &adb.serial, &store, &reset_opts, 5.0).unwrap();
+    assert_eq!(d_reset["cursor_reset"], true);
+    assert_eq!(d_reset["notifications_count"], 1);
+    assert!(d_reset["by_app"].get("com.twitter.android").is_none());
+    assert!(d_reset["by_app"].get("com.whatsapp").is_some());
+
+    // --follow rejects --peek, and appends JSONL events with strict 0600 perms to --out
+    let follow_out = tmp.path().join("digest_events.jsonl");
+    assert_eq!(
+        run_digest_follow(
+            &adb,
+            &adb.serial,
+            &store,
+            &peek_opts,
+            0.2,
+            Some(0.3),
+            Some(&follow_out),
+            true,
+            5.0,
+        )
+        .unwrap_err()
+        .code,
+        "conflicting_flags"
+    );
+    let follow_opts = DigestOptions {
+        cursor: "follow_test".into(),
+        ..DigestOptions::default()
+    };
+    let fsum = run_digest_follow(
+        &adb,
+        &adb.serial,
+        &store,
+        &follow_opts,
+        0.2,
+        Some(0.35),
+        Some(&follow_out),
+        true,
+        5.0,
+    )
+    .unwrap();
+    assert!(fsum["polls"].as_u64().unwrap() >= 1);
+    assert_eq!(fsum["events_emitted"], 1);
+    assert_eq!(fsum["failed_polls"], 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&follow_out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let written = std::fs::read_to_string(&follow_out).unwrap();
+    assert_eq!(written.lines().count(), 1);
+    let parsed_line: serde_json::Value =
+        serde_json::from_str(written.lines().next().unwrap()).unwrap();
+    assert_eq!(parsed_line["has_updates"], true);
+
+    // 2. `screen --interactive` filtering & safe mode-switch diff fallback
+    let dev = ResolvedDevice {
+        serial: adb.serial.clone(),
+        device_key: "hw_screen_i".into(),
+        hardware_serial: "HWSI".into(),
+        hardware_id_available: true,
+        endpoint: adb.endpoint.clone(),
+    };
+    let sstore = DeviceStateStore::new(tmp.path().join("sstate"), &dev.device_key).unwrap();
+    let mut drv = PhoneDriver::new(&adb, dev.clone(), sstore.clone());
+    drv.hierarchy_override = Some(Box::new(|_| {
+        Ok("<hierarchy rotation='0'>\
+            <node class='android.widget.TextView' text='Static Header' clickable='false' bounds='[20,40][600,100]'/>\
+            <node class='android.widget.TextView' text='Decorative Subtitle' clickable='false' bounds='[20,110][600,160]'/>\
+            <node class='android.widget.TextView' text='Hold Menu' clickable='false' long-clickable='true' bounds='[20,165][600,195]'/>\
+            <node class='android.widget.EditText' resource-id='com.demo:id/username' hint='Username' clickable='true' focusable='true' enabled='true' bounds='[20,200][700,280]'/>\
+            <node class='android.widget.Button' text='Continue' clickable='true' enabled='true' bounds='[20,320][700,400]'/>\
+            </hierarchy>".into())
+    }));
+
+    let interactive_screen = drv
+        .capture_screen_with_options(false, "main", "off", Some(120), Some(80), false, None, true)
+        .unwrap();
+    assert_eq!(interactive_screen["interactive_only"], true);
+    let rendered_i = interactive_screen["rendered"].as_str().unwrap();
+    assert!(!rendered_i.contains("Static Header"));
+    assert!(!rendered_i.contains("Decorative Subtitle"));
+    assert!(rendered_i.contains("Hold Menu"));
+    assert!(rendered_i.contains("Continue"));
+    assert!(rendered_i.contains("Username"));
+
+    // `--after` preserves interactive_only baseline from session "main" AND strips bloated elements on no_change
+    let mut after_res = json!({ "x": 360, "y": 360 });
+    let mut after_msg = "tapped 1.4 @360,360".to_string();
+    maybe_attach_after(&drv, &mut after_res, &mut after_msg, true, 0, "main").unwrap();
+    assert_eq!(after_res["action_completed"], true);
+    assert_eq!(after_res["after"]["mode"], "no_change");
+    assert_eq!(after_res["after"]["interactive_only"], true);
+    assert!(after_res["after"].get("elements").is_none());
+
+    // `--after` never hides a completed action if observation fails (High #5)
+    let mut err_drv = PhoneDriver::new(&adb, dev.clone(), sstore.clone());
+    err_drv.hierarchy_override = Some(Box::new(|_| {
+        Err(PhontrolError::device(
+            "dump_failed",
+            "simulated uiautomator error",
+        ))
+    }));
+    let mut err_res = json!({ "x": 10, "y": 20 });
+    let mut err_msg = "tapped 10,20 @10,20".to_string();
+    maybe_attach_after(&err_drv, &mut err_res, &mut err_msg, true, 0, "main").unwrap();
+    assert_eq!(err_res["action_completed"], true);
+    assert_eq!(err_res["after_error"]["code"], "dump_failed");
+    assert!(err_msg.contains("action completed"));
+
+    // Switching from interactive_only=true to false with diff=true cleanly falls back to "full"
+    let switched_full = drv
+        .capture_screen_with_options(true, "main", "off", Some(120), Some(80), false, None, false)
+        .unwrap();
+    assert_eq!(switched_full["mode"], "full");
+    assert_eq!(switched_full["interactive_only"], false);
+    assert!(
+        switched_full["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("Static Header")
+    );
+
+    // 3. `fill` form preflight fail-closed + no secret echo + happy-path multi-field + submit identity
+    assert_eq!(
+        parse_field_assignment("Email=hi=there@example.com").unwrap(),
+        ("Email".to_string(), "hi=there@example.com".to_string())
+    );
+    let bad_parse = parse_field_assignment("=SUPER_SECRET_PASSWORD").unwrap_err();
+    assert_eq!(bad_parse.code, "invalid_field");
+    assert!(!bad_parse.message.contains("SUPER_SECRET_PASSWORD"));
+    assert_eq!(
+        sanitize_fleet_command_args(&[
+            "fill".into(),
+            "--field".into(),
+            "Password=TOP_SECRET".into(),
+            "--field=Token=ABC123".into(),
+        ]),
+        vec![
+            "fill",
+            "--field",
+            "Password=<redacted>",
+            "--field=Token=<redacted>",
+        ]
+    );
+
+    let submit_enabled = Rc::new(RefCell::new(false));
+    let submit_enabled_c = submit_enabled.clone();
+    let fill_adb = MockAdb::new().with_hook(move |args| {
+        let joined = args.join(" ");
+        if joined.contains("ime list -a -s") || joined.contains("default_input_method") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "com.github.uiautomator2/.AdbKeyboard\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("ADB_KEYBOARD_INPUT_TEXT") {
+            *submit_enabled_c.borrow_mut() = true;
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "Broadcast completed: result=-1\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        None
+    });
+    let fstore = DeviceStateStore::new(tmp.path().join("fstate"), "hw_fill").unwrap();
+    let mut fdrv = PhoneDriver::new(&fill_adb, dev, fstore);
+    let submit_enabled_h = submit_enabled.clone();
+    fdrv.hierarchy_override = Some(Box::new(move |_| {
+        let en = if *submit_enabled_h.borrow() {
+            "true"
+        } else {
+            "false"
+        };
+        Ok(format!(
+            "<hierarchy rotation='0'>\
+            <node class='android.widget.EditText' resource-id='com.demo:id/user_field' hint='Username' clickable='true' focusable='true' enabled='true' bounds='[20,200][700,280]'/>\
+            <node class='android.widget.EditText' resource-id='com.demo:id/pass_field' hint='Password' clickable='true' focusable='true' enabled='true' bounds='[20,300][700,380]'/>\
+            <node class='android.widget.Button' text='Sign In' clickable='true' enabled='{en}' bounds='[20,420][700,500]'/>\
+            </hierarchy>"
+        ))
+    }));
+
+    // Preflight failure on missing second field mutates ZERO fields (no tap or ADB_INPUT_B64)!
+    assert_eq!(
+        fdrv.fill_form(
+            &[
+                ("Username".into(), "alice".into()),
+                ("NonExistent".into(), "x".into()),
+            ],
+            Some("Sign In"),
+            false,
+            false,
+        )
+        .unwrap_err()
+        .code,
+        "field_not_found"
+    );
+    assert!(!fill_adb.calls.borrow().iter().any(|c| {
+        c.join(" ").contains("ADB_KEYBOARD_INPUT_TEXT") || c.join(" ").contains("input tap")
+    }));
+
+    // Preflight failure on missing submit button mutates ZERO fields
+    assert_eq!(
+        fdrv.fill_form(
+            &[("Username".into(), "alice".into())],
+            Some("Missing Button"),
+            false,
+            false,
+        )
+        .unwrap_err()
+        .code,
+        "submit_not_found"
+    );
+    assert!(
+        !fill_adb
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.join(" ").contains("ADB_KEYBOARD_INPUT_TEXT"))
+    );
+
+    // Happy path: fills both fields and taps Sign In (which transitions disabled -> enabled)
+    let filled = fdrv
+        .fill_form(
+            &[
+                ("Username".into(), "alice".into()),
+                ("pass_field".into(), "s3cr3t".into()),
+            ],
+            Some("Sign In"),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(filled["filled_count"], 2);
+    assert_eq!(filled["submitted"]["matched_label"], "Sign In");
+    assert_eq!(filled["submitted"]["x"], 360);
+    assert_eq!(filled["submitted"]["y"], 460);
+
+    // Submit identity guard (High #4): if preflighted "Send" stays disabled while "Send later" is
+    // enabled, `fill` MUST NOT tap "Send later" — fails closed with `submit_not_enabled` and
+    // reports completed field names WITHOUT echoing values!
+    let mut id_drv = PhoneDriver::new(
+        &fill_adb,
+        ResolvedDevice {
+            serial: fill_adb.serial.clone(),
+            device_key: "hw_fill_id".into(),
+            hardware_serial: "HWFID".into(),
+            hardware_id_available: true,
+            endpoint: fill_adb.endpoint.clone(),
+        },
+        DeviceStateStore::new(tmp.path().join("fidstate"), "hw_fill_id").unwrap(),
+    );
+    id_drv.hierarchy_override = Some(Box::new(|_| {
+        Ok("<hierarchy rotation='0'>\
+            <node class='android.widget.EditText' resource-id='com.demo:id/msg_input' hint='Message' clickable='true' focusable='true' enabled='true' bounds='[20,200][700,280]'/>\
+            <node class='android.widget.Button' resource-id='com.demo:id/btn_send' text='Send' clickable='true' enabled='false' bounds='[20,320][300,400]'/>\
+            <node class='android.widget.Button' resource-id='com.demo:id/btn_send_later' text='Send later' clickable='true' enabled='true' bounds='[320,320][700,400]'/>\
+            </hierarchy>".into())
+    }));
+    let sub_err = id_drv
+        .fill_form(
+            &[("Message".into(), "CONFIDENTIAL_BODY".into())],
+            Some("Send"),
+            false,
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(sub_err.code, "submit_not_enabled");
+    assert_eq!(
+        sub_err.data.as_ref().unwrap()["filled_fields"],
+        json!(["Message"])
+    );
+    assert!(
+        !sub_err
+            .data
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("CONFIDENTIAL_BODY")
+    );
+
+    // 4. Fleet guard blocks `digest --follow` and `digest --out` (out requires follow)
+    let phones = vec!["SER_A".to_string(), "SER_B".to_string()];
+    assert_eq!(
+        run_fleet_exec(&phones, &["digest".into(), "--follow".into()], None, 5.0)
+            .unwrap_err()
+            .code,
+        "unsupported_fleet_command"
+    );
+    assert_eq!(
+        run_fleet_exec(
+            &phones,
+            &["digest".into(), "--out".into(), "shared.jsonl".into()],
+            None,
+            5.0
+        )
+        .unwrap_err()
+        .code,
+        "out_requires_follow"
+    );
+
+    // 5. MCP exposes phontrol_digest & phontrol_fill (22 tools total) with strict upfront validation
+    let mut sess = McpSession::default();
+    let _ = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        None,
+        None,
+        5.0,
+    );
+    let tools = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    let tool_names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names.len(), 22);
+    assert!(tool_names.contains(&"phontrol_digest"));
+    assert!(tool_names.contains(&"phontrol_fill"));
+
+    let empty_fill = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "phontrol_fill", "arguments": {"fields": {}}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(empty_fill["error"]["code"], -32602);
+
+    let bad_cur_mcp = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "phontrol_digest", "arguments": {"cursor": "../evil"}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(bad_cur_mcp["error"]["code"], -32602);
+
+    let reset_peek_mcp = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "phontrol_digest", "arguments": {"reset": true, "peek": true}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(reset_peek_mcp["error"]["code"], -32602);
+
+    let blank_submit_mcp = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "phontrol_fill", "arguments": {"fields": {"A": "1"}, "submit": "   "}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(blank_submit_mcp["error"]["code"], -32602);
 }

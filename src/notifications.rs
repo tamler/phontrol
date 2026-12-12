@@ -32,11 +32,24 @@ pub struct NotificationItem {
     pub subtext: String,
 }
 
-pub fn parse_notifications_dumpsys(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawNotificationItem {
+    pub package: String,
+    pub user: i32,
+    pub id: i32,
+    pub tag: String,
+    pub raw_title: String,
+    pub raw_text: String,
+    pub raw_subtext: String,
+    pub title: String,
+    pub text: String,
+    pub subtext: String,
+}
+
+pub fn parse_raw_notifications_dumpsys(
     raw: &str,
-    pkg_filter: Option<&str>,
-    max_items: usize,
-) -> Result<(Vec<NotificationItem>, bool)> {
+    pkg_filters: &[String],
+) -> Result<Vec<RawNotificationItem>> {
     static RECORD_RE: OnceLock<Regex> = OnceLock::new();
     static EXTRA_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -48,12 +61,22 @@ pub fn parse_notifications_dumpsys(
     }
     let head: String = raw.chars().take(400).collect::<String>().to_lowercase();
     if head.contains("permission denial") || head.contains("can't find service: notification") {
-        let first = raw.lines().next().unwrap_or("permission denied").trim();
+        let first: String = raw
+            .lines()
+            .next()
+            .unwrap_or("permission denied")
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
         return Err(PhontrolError::new("notifications_unavailable", first));
     }
 
     let rec_re = RECORD_RE.get_or_init(|| {
-        Regex::new(r"NotificationRecord\([^:]+:\s*pkg=(?P<pkg>[^\s]+)\s+user=UserHandle\{(?P<user>-?\d+)\}\s+id=(?P<id>-?\d+)").unwrap()
+        Regex::new(
+            r"NotificationRecord\([^:]+:\s*pkg=(?P<pkg>[^\s]+)\s+user=UserHandle\{(?P<user>-?\d+)\}\s+id=(?P<id>-?\d+)(?:\s+tag=(?P<tag>[^\s)]+))?",
+        )
+        .unwrap()
     });
     let ext_re = EXTRA_RE.get_or_init(|| {
         Regex::new(r"^\s*android\.(?P<field>title|text|subText|bigText)=(?:String|SpannableString|CharSequence)?\s*\((?P<val>.*)\)\s*$").unwrap()
@@ -63,32 +86,42 @@ pub fn parse_notifications_dumpsys(
     let mut cur_pkg: Option<String> = None;
     let mut cur_user = 0i32;
     let mut cur_id = 0i32;
-    let mut fields: HashMap<String, String> = HashMap::new();
+    let mut cur_tag = String::new();
+    let mut raw_fields: HashMap<String, String> = HashMap::new();
 
     let flush = |cur_pkg: &mut Option<String>,
                  cur_user: i32,
                  cur_id: i32,
-                 fields: &mut HashMap<String, String>,
-                 records: &mut Vec<NotificationItem>| {
+                 cur_tag: &mut String,
+                 raw_fields: &mut HashMap<String, String>,
+                 records: &mut Vec<RawNotificationItem>| {
         if let Some(pkg) = cur_pkg.take() {
-            if pkg_filter.is_none() || pkg_filter == Some(pkg.as_str()) {
-                let title = fields.get("title").cloned().unwrap_or_default();
-                let text = fields
+            if pkg_filters.is_empty() || pkg_filters.iter().any(|p| p == &pkg) {
+                let raw_title = raw_fields.get("title").cloned().unwrap_or_default();
+                let raw_text = raw_fields
                     .get("bigText")
-                    .or_else(|| fields.get("text"))
+                    .or_else(|| raw_fields.get("text"))
                     .cloned()
                     .unwrap_or_default();
-                let subtext = fields.get("subText").cloned().unwrap_or_default();
-                records.push(NotificationItem {
+                let raw_subtext = raw_fields.get("subText").cloned().unwrap_or_default();
+                let title = format_label(&raw_title, MAX_LABEL_LEN);
+                let text = format_label(&raw_text, MAX_LABEL_LEN);
+                let subtext = format_label(&raw_subtext, MAX_LABEL_LEN);
+                records.push(RawNotificationItem {
                     package: pkg,
                     user: cur_user,
                     id: cur_id,
+                    tag: std::mem::take(cur_tag),
+                    raw_title,
+                    raw_text,
+                    raw_subtext,
                     title,
                     text,
                     subtext,
                 });
             }
-            fields.clear();
+            cur_tag.clear();
+            raw_fields.clear();
         }
     };
 
@@ -98,27 +131,109 @@ pub fn parse_notifications_dumpsys(
             .iter()
             .any(|p| stripped.starts_with(p))
         {
-            flush(&mut cur_pkg, cur_user, cur_id, &mut fields, &mut records);
+            flush(
+                &mut cur_pkg,
+                cur_user,
+                cur_id,
+                &mut cur_tag,
+                &mut raw_fields,
+                &mut records,
+            );
             break;
         }
         if let Some(cap) = rec_re.captures(line) {
-            flush(&mut cur_pkg, cur_user, cur_id, &mut fields, &mut records);
+            flush(
+                &mut cur_pkg,
+                cur_user,
+                cur_id,
+                &mut cur_tag,
+                &mut raw_fields,
+                &mut records,
+            );
             cur_pkg = Some(cap["pkg"].to_string());
             cur_user = cap["user"].parse().unwrap_or(0);
             cur_id = cap["id"].parse().unwrap_or(0);
+            cur_tag = cap
+                .name("tag")
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
             continue;
         }
         if cur_pkg.is_some()
             && let Some(cap) = ext_re.captures(line)
         {
-            let val = format_label(&cap["val"], MAX_LABEL_LEN);
-            if !val.is_empty() && !val.eq_ignore_ascii_case("null") {
-                fields.insert(cap["field"].to_string(), val);
+            let trimmed = cap["val"].trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("null") {
+                raw_fields.insert(cap["field"].to_string(), trimmed.to_string());
             }
         }
     }
-    flush(&mut cur_pkg, cur_user, cur_id, &mut fields, &mut records);
+    flush(
+        &mut cur_pkg,
+        cur_user,
+        cur_id,
+        &mut cur_tag,
+        &mut raw_fields,
+        &mut records,
+    );
+    Ok(records)
+}
 
+pub fn fetch_raw_notifications(
+    adb: &dyn AdbClient,
+    serial: &str,
+    pkg_filters: &[String],
+    timeout_sec: f64,
+) -> Result<Vec<RawNotificationItem>> {
+    for p in pkg_filters {
+        validate_package_name(p)?;
+    }
+    let mut proc = adb.run(
+        &["shell", "dumpsys notification --noredact"],
+        Some(serial),
+        timeout_sec,
+        false,
+    )?;
+    if proc.returncode != 0
+        || proc.stdout.contains("Unknown option")
+        || proc.stdout.trim().is_empty()
+    {
+        proc = adb.run(
+            &["shell", "dumpsys notification"],
+            Some(serial),
+            timeout_sec,
+            false,
+        )?;
+    }
+    if proc.returncode != 0 {
+        return Err(PhontrolError::new(
+            "notifications_unavailable",
+            format!(
+                "dumpsys notification exited with status {}.",
+                proc.returncode
+            ),
+        ));
+    }
+    parse_raw_notifications_dumpsys(&proc.stdout, pkg_filters)
+}
+
+pub fn parse_notifications_dumpsys(
+    raw: &str,
+    pkg_filter: Option<&str>,
+    max_items: usize,
+) -> Result<(Vec<NotificationItem>, bool)> {
+    let filters: Vec<String> = pkg_filter.map(|p| vec![p.to_string()]).unwrap_or_default();
+    let mut records: Vec<NotificationItem> = parse_raw_notifications_dumpsys(raw, &filters)?
+        .into_iter()
+        .map(|r| NotificationItem {
+            package: r.package,
+            user: r.user,
+            id: r.id,
+            title: r.title,
+            text: r.text,
+            subtext: r.subtext,
+        })
+        .collect();
     let truncated = records.len() > max_items;
     if truncated {
         records.truncate(max_items);

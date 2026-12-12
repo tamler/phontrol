@@ -18,7 +18,7 @@ use crate::media::{
 use crate::ocr::run_ocr;
 use crate::screen::{
     Element, Rect, ScreenSnapshot, assign_refs, compute_diff_lines, compute_view_lines,
-    ocr_boxes_to_elements, parse_hierarchy_xml, render_full_text,
+    is_interactive_element, ocr_boxes_to_elements, parse_hierarchy_xml, render_full_text,
 };
 use crate::state::DeviceStateStore;
 use crate::u2::{U2_IME_ID, u2_jsonrpc};
@@ -276,6 +276,30 @@ impl<'a> PhoneDriver<'a> {
         strict_capture: bool,
         shot_path: Option<&Path>,
     ) -> Result<Value> {
+        self.capture_screen_with_options(
+            diff,
+            session,
+            ocr_mode,
+            max_elements,
+            max_ocr,
+            strict_capture,
+            shot_path,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_screen_with_options(
+        &self,
+        diff: bool,
+        session: &str,
+        ocr_mode: &str,
+        max_elements: Option<usize>,
+        max_ocr: Option<usize>,
+        strict_capture: bool,
+        shot_path: Option<&Path>,
+        interactive_only: bool,
+    ) -> Result<Value> {
         let (mut snap, mut pil_img, mut png_bytes) = self.capture_snapshot_once(ocr_mode, 15.0)?;
         if snap.capture_uncertain {
             thread::sleep(Duration::from_millis(120));
@@ -335,14 +359,31 @@ impl<'a> PhoneDriver<'a> {
         self.store
             .update_ref_details(&mut state, &snap, &snap.elements);
 
-        let (shown_tree, shown_ocr, tree_trunc, ocr_trunc) =
-            compute_view_lines(&snap, max_elements, max_ocr);
+        let (shown_tree, shown_ocr, tree_trunc, ocr_trunc) = if interactive_only {
+            let interactive_elems: Vec<Element> = snap
+                .elements
+                .iter()
+                .filter(|e| is_interactive_element(e))
+                .cloned()
+                .collect();
+            let filtered_snap = ScreenSnapshot {
+                elements: interactive_elems,
+                ocr_elements: Vec::new(),
+                ..snap.clone()
+            };
+            compute_view_lines(&filtered_snap, max_elements, max_ocr)
+        } else {
+            compute_view_lines(&snap, max_elements, max_ocr)
+        };
         let truncated = tree_trunc || ocr_trunc;
         let ocr_enabled = ocr_mode == "on" || (ocr_mode == "auto" && !snap.ocr_elements.is_empty());
 
-        let (mode, diff_lines) = if diff {
+        let baseline = state.sessions.get(session);
+        let baseline_mode_matches =
+            baseline.is_some_and(|b| b.interactive_only == interactive_only);
+        let (mode, diff_lines) = if diff && baseline_mode_matches {
             compute_diff_lines(
-                state.sessions.get(session),
+                baseline,
                 &snap,
                 state.epoch,
                 &shown_tree,
@@ -364,6 +405,7 @@ impl<'a> PhoneDriver<'a> {
             ocr_enabled,
             max_elements,
             truncated,
+            interactive_only,
         );
         self.store.save_refs(&state)?;
 
@@ -393,6 +435,7 @@ impl<'a> PhoneDriver<'a> {
 
         Ok(json!({
             "mode": mode,
+            "interactive_only": interactive_only,
             "epoch": state.epoch,
             "gen": state.generation,
             "session": session,
@@ -407,6 +450,7 @@ impl<'a> PhoneDriver<'a> {
             "capture_uncertain": snap.capture_uncertain,
             "truncated": truncated,
             "total_elements": snap.elements.len(),
+            "shown_elements": shown_tree.len(),
             "total_ocr": snap.ocr_elements.len(),
             "elements": shown_tree.iter().map(Element::to_json).collect::<Vec<_>>(),
             "ocr": shown_ocr.iter().map(Element::to_json).collect::<Vec<_>>(),
@@ -2122,7 +2166,624 @@ impl<'a> PhoneDriver<'a> {
             }
         }
     }
+    /// Fill multiple form fields in a single turn with upfront fail-closed preflight matching
+    /// and optional submit button tap.
+    pub fn fill_form(
+        &self,
+        fields: &[(String, String)],
+        submit: Option<&str>,
+        clear: bool,
+        allow_ascii_fallback: bool,
+    ) -> Result<Value> {
+        if fields.is_empty() {
+            return Err(PhontrolError::validation(
+                "missing_fields",
+                "Specify at least one `--field \"Label=Value\"` entry.",
+            ));
+        }
+        if fields.len() > 20 {
+            return Err(PhontrolError::validation(
+                "too_many_fields",
+                "Maximum 20 fields per `fill` command.",
+            ));
+        }
+        let mut seen_queries = HashSet::new();
+        for (q, _) in fields {
+            let trimmed = q.trim();
+            if trimmed.is_empty() {
+                return Err(PhontrolError::validation(
+                    "invalid_field",
+                    "Field label cannot be blank.",
+                ));
+            }
+            if !seen_queries.insert(trimmed.to_lowercase()) {
+                return Err(PhontrolError::validation(
+                    "duplicate_field",
+                    format!("Duplicate field query {trimmed:?}."),
+                ));
+            }
+        }
+        if let Some(sub) = submit
+            && sub.trim().is_empty()
+        {
+            return Err(PhontrolError::validation(
+                "invalid_submit",
+                "--submit label cannot be blank.",
+            ));
+        }
+
+        // Capture & assign fresh refs so every matched field gets a verified ref.
+        let (mut snap, _, _) = self.capture_snapshot_once("off", 12.0)?;
+        if snap.capture_uncertain {
+            thread::sleep(Duration::from_millis(120));
+            snap = self.capture_snapshot_once("off", 12.0)?.0;
+        }
+        if snap.capture_uncertain {
+            return Err(PhontrolError::new(
+                "capture_uncertain",
+                "Screen state changed mid-capture; refusing to fill form.",
+            ));
+        }
+        let mut state = self.store.load_refs()?;
+        state.generation += 1;
+        state.next_ref = assign_refs(
+            &mut snap.elements,
+            &snap.app_pkg,
+            snap.rotation,
+            state.epoch,
+            state.generation,
+            state.next_ref,
+            &mut state.ref_map,
+        );
+        self.store
+            .update_ref_details(&mut state, &snap, &snap.elements);
+        self.store.save_refs(&state)?;
+
+        let inputs: Vec<&Element> = snap
+            .elements
+            .iter()
+            .filter(|e| {
+                (e.role == "input" || e.states.iter().any(|s| s == "editable"))
+                    && !e.states.iter().any(|s| s == "disabled")
+                    && e.bounds.w > 0
+                    && e.bounds.h > 0
+            })
+            .collect();
+
+        struct PlannedField {
+            query: String,
+            ref_id: String,
+            resource_id: String,
+            path: String,
+            hint: String,
+            initial_label: String,
+            value: String,
+        }
+        struct PlannedSubmit {
+            query: String,
+            resource_id: String,
+            path: String,
+            label: String,
+            role: String,
+        }
+
+        let initial_app = snap.app_pkg.clone();
+        let initial_window = snap.focus_window.clone();
+
+        // Preflight-match ALL fields before typing into any of them (fail-closed atomicity).
+        let mut plan: Vec<PlannedField> = Vec::with_capacity(fields.len());
+        let mut used_refs: HashSet<String> = HashSet::new();
+        for (query, value) in fields {
+            let needle = query.trim().to_lowercase();
+            let rid_tail = |e: &&Element| -> String {
+                e.resource_id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&e.resource_id)
+                    .to_lowercase()
+            };
+            let exact: Vec<&Element> = inputs
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.label.trim().to_lowercase() == needle
+                        || e.hint.trim().to_lowercase() == needle
+                        || rid_tail(e) == needle
+                })
+                .collect();
+            let matched: Vec<&Element> = if !exact.is_empty() {
+                exact
+            } else {
+                inputs
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        e.label.to_lowercase().contains(&needle)
+                            || e.hint.to_lowercase().contains(&needle)
+                            || rid_tail(e).contains(&needle)
+                    })
+                    .collect()
+            };
+            if matched.is_empty() {
+                return Err(PhontrolError::validation(
+                    "field_not_found",
+                    format!("No editable input matched field {query:?}."),
+                ));
+            }
+            if matched.len() > 1 {
+                return Err(PhontrolError::validation(
+                    "field_ambiguous",
+                    format!(
+                        "Field {query:?} matched {} inputs; use a more specific label or hint.",
+                        matched.len()
+                    ),
+                ));
+            }
+            let chosen = matched[0];
+            let target_ref = chosen.ref_id.clone();
+            if !used_refs.insert(target_ref.clone()) {
+                return Err(PhontrolError::validation(
+                    "field_collision",
+                    format!(
+                        "Multiple `--field` entries resolved to the same input ref {target_ref}."
+                    ),
+                ));
+            }
+            plan.push(PlannedField {
+                query: query.clone(),
+                ref_id: target_ref,
+                resource_id: chosen.resource_id.clone(),
+                path: chosen.path.clone(),
+                hint: chosen.hint.clone(),
+                initial_label: chosen.label.clone(),
+                value: value.clone(),
+            });
+        }
+
+        // Preflight-check optional submit button before typing (allow initially disabled submit
+        // buttons that become enabled once fields are filled, and retain exact button identity).
+        fn find_submit_matches<'a>(
+            elements: &'a [Element],
+            needle: &str,
+            require_enabled: bool,
+        ) -> Vec<&'a Element> {
+            let sub_low = needle.trim().to_lowercase();
+            let base = |e: &&Element| {
+                e.role != "input"
+                    && e.states.iter().any(|s| s == "clickable")
+                    && (!require_enabled || !e.states.iter().any(|s| s == "disabled"))
+                    && e.bounds.w > 0
+                    && e.bounds.h > 0
+                    && !e.label.is_empty()
+            };
+            let exact: Vec<&Element> = elements
+                .iter()
+                .filter(|e| base(e) && e.label.trim().to_lowercase() == sub_low)
+                .collect();
+            if !exact.is_empty() {
+                exact
+            } else {
+                elements
+                    .iter()
+                    .filter(|e| base(e) && e.label.to_lowercase().contains(&sub_low))
+                    .collect()
+            }
+        }
+        let planned_submit: Option<PlannedSubmit> = if let Some(sub) = submit {
+            let submit_matches = find_submit_matches(&snap.elements, sub, false);
+            if submit_matches.is_empty() {
+                return Err(PhontrolError::validation(
+                    "submit_not_found",
+                    format!("No clickable submit button matched {sub:?}; no fields were modified."),
+                ));
+            }
+            if submit_matches.len() > 1 {
+                return Err(PhontrolError::validation(
+                    "submit_ambiguous",
+                    format!(
+                        "Submit button {sub:?} matched {} controls; use a more specific label (no fields were modified).",
+                        submit_matches.len()
+                    ),
+                ));
+            }
+            let s = submit_matches[0];
+            Some(PlannedSubmit {
+                query: sub.trim().to_string(),
+                resource_id: s.resource_id.clone(),
+                path: s.path.clone(),
+                label: s.label.clone(),
+                role: s.role.clone(),
+            })
+        } else {
+            None
+        };
+
+        // Helper: re-capture a consistent snapshot (retrying once if mid-transition) and verify
+        // we are still on the same app & focus window.
+        let capture_consistent_same_window = |stage: &str| -> Result<ScreenSnapshot> {
+            let (mut s, _, _) = self.capture_snapshot_once("off", 10.0)?;
+            if s.capture_uncertain {
+                thread::sleep(Duration::from_millis(120));
+                s = self.capture_snapshot_once("off", 10.0)?.0;
+            }
+            if s.capture_uncertain {
+                return Err(PhontrolError::new(
+                    "capture_uncertain",
+                    format!("Screen state changed mid-capture during fill ({stage})."),
+                ));
+            }
+            if s.app_pkg != initial_app || s.focus_window != initial_window {
+                return Err(PhontrolError::new(
+                    "window_changed",
+                    format!(
+                        "Active window changed during fill ({stage}): expected {initial_app}/{initial_window}, got {}/{}.",
+                        s.app_pkg, s.focus_window
+                    ),
+                ));
+            }
+            Ok(s)
+        };
+
+        // Helper: re-resolve a preflighted editable field on a live snapshot by its original
+        // discriminator (surviving sibling label mutations and keyboard layout shifts).
+        fn resolve_live_field<'a>(
+            elements: &'a [Element],
+            pf: &PlannedField,
+        ) -> Result<&'a Element> {
+            let live_inputs: Vec<&Element> = elements
+                .iter()
+                .filter(|e| {
+                    (e.role == "input" || e.states.iter().any(|s| s == "editable"))
+                        && !e.states.iter().any(|s| s == "disabled")
+                        && e.bounds.w > 0
+                        && e.bounds.h > 0
+                })
+                .collect();
+
+            // 1. Exact resource_id + path
+            if !pf.resource_id.is_empty() {
+                let by_rid_path: Vec<&Element> = live_inputs
+                    .iter()
+                    .copied()
+                    .filter(|e| e.resource_id == pf.resource_id && e.path == pf.path)
+                    .collect();
+                if by_rid_path.len() == 1 {
+                    return Ok(by_rid_path[0]);
+                }
+                let by_rid: Vec<&Element> = live_inputs
+                    .iter()
+                    .copied()
+                    .filter(|e| e.resource_id == pf.resource_id)
+                    .collect();
+                if by_rid.len() == 1 {
+                    return Ok(by_rid[0]);
+                }
+            }
+            // 2. Exact hint (+ path tiebreaker if needed)
+            if !pf.hint.is_empty() {
+                let by_hint_path: Vec<&Element> = live_inputs
+                    .iter()
+                    .copied()
+                    .filter(|e| e.hint == pf.hint && e.path == pf.path)
+                    .collect();
+                if by_hint_path.len() == 1 {
+                    return Ok(by_hint_path[0]);
+                }
+                let by_hint: Vec<&Element> = live_inputs
+                    .iter()
+                    .copied()
+                    .filter(|e| e.hint == pf.hint)
+                    .collect();
+                if by_hint.len() == 1 {
+                    return Ok(by_hint[0]);
+                }
+            }
+            // 3. Exact path + initial label
+            let by_path: Vec<&Element> = live_inputs
+                .iter()
+                .copied()
+                .filter(|e| e.path == pf.path && e.label == pf.initial_label)
+                .collect();
+            if by_path.len() == 1 {
+                return Ok(by_path[0]);
+            }
+            let by_path_only: Vec<&Element> = live_inputs
+                .iter()
+                .copied()
+                .filter(|e| e.path == pf.path)
+                .collect();
+            if by_path_only.len() == 1 {
+                return Ok(by_path_only[0]);
+            }
+            Err(PhontrolError::new(
+                "field_lost",
+                format!(
+                    "Preflighted field {:?} could not be uniquely re-verified as enabled on screen.",
+                    pf.query
+                ),
+            ))
+        }
+
+        // Activate AdbKeyboard ONCE before the loop (if installed) so IME switches never shift
+        // coordinates mid-form between tapping a field and typing into it!
+        let user = self.current_android_user();
+        let use_adb_keyboard = self.ime_installed(&user);
+        if !use_adb_keyboard {
+            if !allow_ascii_fallback || !plan.iter().all(|p| is_printable_ascii(&p.value)) {
+                return Err(PhontrolError::new(
+                    "ime_unavailable",
+                    format!(
+                        "{U2_IME_ID} is not installed (run `phontrol setup` or pass --allow-ascii-fallback for ASCII)."
+                    ),
+                ));
+            }
+        } else {
+            let prev_ime = self.get_default_ime(&user);
+            if !prev_ime.is_empty() && prev_ime != U2_IME_ID && self.store.load_ime().is_none() {
+                self.store.save_ime(&json!({
+                    "user": user,
+                    "previous_ime": prev_ime,
+                    "active_ime": U2_IME_ID,
+                }))?;
+            }
+            if self.get_default_ime(&user) != U2_IME_ID {
+                self.set_default_ime(&user, U2_IME_ID)?;
+                let dl = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < dl {
+                    if self.get_default_ime(&user) == U2_IME_ID {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if self.get_default_ime(&user) != U2_IME_ID {
+                    let _ = self.restore_ime();
+                    return Err(PhontrolError::new(
+                        "ime_setup_failed",
+                        format!("Could not activate {U2_IME_ID}."),
+                    ));
+                }
+            }
+        }
+
+        let mut filled: Vec<Value> = Vec::with_capacity(plan.len());
+        let mut completed_field_names: Vec<String> = Vec::with_capacity(plan.len());
+        let attach_partial = |e: PhontrolError, done: &[String]| -> PhontrolError {
+            if done.is_empty() {
+                e
+            } else {
+                e.with_data(json!({ "filled_fields": done }))
+            }
+        };
+
+        let fill_loop_res: Result<()> = (|| {
+            for (idx, pf) in plan.iter().enumerate() {
+                // Re-resolve live field position right before tapping (handles keyboard resize!).
+                let live_snap = if idx == 0 {
+                    snap.clone()
+                } else {
+                    capture_consistent_same_window(&format!("field:{}", pf.query))
+                        .map_err(|e| attach_partial(e, &completed_field_names))?
+                };
+                let live_el = resolve_live_field(&live_snap.elements, pf)
+                    .map_err(|e| attach_partial(e, &completed_field_names))?;
+                let (cx, cy) = (live_el.bounds.cx(), live_el.bounds.cy());
+                let (xs, ys) = (cx.to_string(), cy.to_string());
+                self.adb
+                    .shell_args(&self.device.serial, &["input", "tap", &xs, &ys], 10.0, true)
+                    .map_err(|e| attach_partial(e, &completed_field_names))?;
+                thread::sleep(Duration::from_millis(200));
+
+                // Re-verify live focus after tapping: if another distinct editable input owns focus
+                // (e.g. layout shifted under tap), abort before clearing/typing into the wrong field!
+                let focus_snap = capture_consistent_same_window(&format!("focus:{}", pf.query))
+                    .map_err(|e| attach_partial(e, &completed_field_names))?;
+                let target_after = resolve_live_field(&focus_snap.elements, pf)
+                    .map_err(|e| attach_partial(e, &completed_field_names))?;
+                let other_focused = focus_snap.elements.iter().any(|e| {
+                    (e.role == "input" || e.states.iter().any(|s| s == "editable"))
+                        && e.states.iter().any(|s| s == "focused")
+                        && !(e.path == target_after.path
+                            && e.resource_id == target_after.resource_id
+                            && e.hint == target_after.hint)
+                });
+                if other_focused {
+                    return Err(attach_partial(
+                        PhontrolError::new(
+                            "focus_mismatch",
+                            format!(
+                                "Focus landed on a different input after tapping field {:?}; aborting before typing.",
+                                pf.query
+                            ),
+                        ),
+                        &completed_field_names,
+                    ));
+                }
+
+                let method = if use_adb_keyboard {
+                    if clear {
+                        self.one_shot_ime_broadcast("ADB_KEYBOARD_CLEAR_TEXT", &[])
+                            .map_err(|e| attach_partial(e, &completed_field_names))?;
+                    }
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(pf.value.as_bytes());
+                    self.one_shot_ime_broadcast("ADB_KEYBOARD_INPUT_TEXT", &[("text", &b64)])
+                        .map_err(|e| attach_partial(e, &completed_field_names))?;
+                    "adb_keyboard_b64"
+                } else {
+                    if clear {
+                        self.adb
+                            .shell_args(
+                                &self.device.serial,
+                                &["input", "keyevent", "KEYCODE_MOVE_END"],
+                                6.0,
+                                true,
+                            )
+                            .map_err(|e| attach_partial(e, &completed_field_names))?;
+                        self.adb
+                            .shell_args(
+                                &self.device.serial,
+                                &["input", "keyevent", "--longpress", "KEYCODE_DEL"],
+                                6.0,
+                                true,
+                            )
+                            .map_err(|e| attach_partial(e, &completed_field_names))?;
+                    }
+                    let encoded = encode_adb_input_text(&pf.value);
+                    self.adb
+                        .shell_args(
+                            &self.device.serial,
+                            &["input", "text", &encoded],
+                            10.0,
+                            true,
+                        )
+                        .map_err(|e| attach_partial(e, &completed_field_names))?;
+                    "adb_ascii_fallback"
+                };
+
+                completed_field_names.push(pf.query.clone());
+                filled.push(json!({
+                    "field": pf.query,
+                    "ref": pf.ref_id,
+                    "chars": pf.value.chars().count(),
+                    "method": method,
+                }));
+            }
+            Ok(())
+        })();
+
+        let restore_res = if use_adb_keyboard {
+            self.restore_ime()
+        } else {
+            Ok(json!({ "restored": false }))
+        };
+        fill_loop_res?;
+        if let Err(rerr) = restore_res {
+            return Err(attach_partial(
+                PhontrolError::new(
+                    "ime_restore_failed",
+                    format!(
+                        "Fields were filled, but IME restoration failed (run `phontrol ime restore`): {rerr}"
+                    ),
+                ),
+                &completed_field_names,
+            ));
+        }
+
+        // Submit ONLY the exact preflight-approved button on the same window after verifying enabled.
+        let submitted = if let Some(ps) = planned_submit {
+            let post_snap = capture_consistent_same_window("submit")
+                .map_err(|e| attach_partial(e, &completed_field_names))?;
+            let enabled_clickable = |e: &&Element| {
+                e.role == ps.role
+                    && e.states.iter().any(|s| s == "clickable")
+                    && !e.states.iter().any(|s| s == "disabled")
+                    && e.bounds.w > 0
+                    && e.bounds.h > 0
+            };
+            let matched: Vec<&Element> = if !ps.resource_id.is_empty() {
+                let exact_rid_path: Vec<&Element> = post_snap
+                    .elements
+                    .iter()
+                    .filter(|e| {
+                        enabled_clickable(e) && e.resource_id == ps.resource_id && e.path == ps.path
+                    })
+                    .collect();
+                if !exact_rid_path.is_empty() {
+                    exact_rid_path
+                } else {
+                    post_snap
+                        .elements
+                        .iter()
+                        .filter(|e| {
+                            enabled_clickable(e)
+                                && e.resource_id == ps.resource_id
+                                && e.label == ps.label
+                        })
+                        .collect()
+                }
+            } else {
+                let exact_path_lbl: Vec<&Element> = post_snap
+                    .elements
+                    .iter()
+                    .filter(|e| enabled_clickable(e) && e.path == ps.path && e.label == ps.label)
+                    .collect();
+                if !exact_path_lbl.is_empty() {
+                    exact_path_lbl
+                } else {
+                    post_snap
+                        .elements
+                        .iter()
+                        .filter(|e| enabled_clickable(e) && e.label == ps.label)
+                        .collect()
+                }
+            };
+            if matched.is_empty() {
+                return Err(attach_partial(
+                    PhontrolError::validation(
+                        "submit_not_enabled",
+                        format!(
+                            "Preflighted submit button {:?} is missing or still disabled after filling fields.",
+                            ps.label
+                        ),
+                    ),
+                    &completed_field_names,
+                ));
+            }
+            if matched.len() > 1 {
+                return Err(attach_partial(
+                    PhontrolError::validation(
+                        "submit_ambiguous",
+                        format!(
+                            "Preflighted submit button {:?} matched {} enabled controls after filling fields.",
+                            ps.label,
+                            matched.len()
+                        ),
+                    ),
+                    &completed_field_names,
+                ));
+            }
+            let target = matched[0];
+            let coord = format!("{},{}", target.bounds.cx(), target.bounds.cy());
+            let tap_res = self
+                .tap(&coord, None, false, false, false)
+                .map_err(|e| attach_partial(e, &completed_field_names))?;
+            Some(json!({
+                "query": ps.query,
+                "matched_label": target.label,
+                "role": target.role,
+                "x": tap_res["x"],
+                "y": tap_res["y"],
+            }))
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "filled_count": filled.len(),
+            "filled": filled,
+            "submitted": submitted,
+        }))
+    }
 }
 
-#[allow(dead_code)]
-fn _unused_hashset_marker(_: HashSet<String>) {}
+pub fn parse_field_assignment_at(spec: &str, index_one_based: usize) -> Result<(String, String)> {
+    let Some((label, val)) = spec.split_once('=') else {
+        return Err(PhontrolError::validation(
+            "invalid_field",
+            format!("Field #{index_one_based} is malformed; expected `--field \"Label=Value\"`."),
+        ));
+    };
+    let clean = label.trim();
+    if clean.is_empty() {
+        return Err(PhontrolError::validation(
+            "invalid_field",
+            format!(
+                "Field #{index_one_based} has an empty label; expected `--field \"Label=Value\"`."
+            ),
+        ));
+    }
+    Ok((clean.to_string(), val.to_string()))
+}
+
+pub fn parse_field_assignment(spec: &str) -> Result<(String, String)> {
+    parse_field_assignment_at(spec, 1)
+}

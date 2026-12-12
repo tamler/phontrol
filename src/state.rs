@@ -63,7 +63,24 @@ pub fn unix_secs_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
+pub fn validate_cursor_name(cursor: &str) -> Result<()> {
+    if cursor.is_empty()
+        || cursor.len() > 64
+        || !cursor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(PhontrolError::validation(
+            "invalid_cursor",
+            format!(
+                "Invalid digest cursor name {cursor:?}; use 1..=64 ASCII letters, digits, '_' or '-'."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn atomic_write_text_inner(path: &Path, text: &str, private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             PhontrolError::new(
@@ -80,19 +97,43 @@ pub fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp_path = path.with_file_name(format!(".{fname}.{pid}.{nanos}.tmp"));
     {
-        let mut fh = File::create(&tmp_path).map_err(|e| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut fh = opts.open(&tmp_path).map_err(|e| {
             PhontrolError::new(
                 "io_error",
                 format!("Failed to write {}: {e}", tmp_path.display()),
             )
         })?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            fh.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    PhontrolError::new(
+                        "io_error",
+                        format!(
+                            "Failed to set 0600 permissions on {}: {e}",
+                            tmp_path.display()
+                        ),
+                    )
+                })?;
+        }
         fh.write_all(text.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
             PhontrolError::new(
                 "io_error",
                 format!("Failed to write {}: {e}", tmp_path.display()),
             )
         })?;
         fh.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
             PhontrolError::new(
                 "io_error",
                 format!("Failed to sync {}: {e}", tmp_path.display()),
@@ -109,11 +150,22 @@ pub fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
+    atomic_write_text_inner(path, text, false)
+}
+
 pub fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> Result<()> {
     let mut s = serde_json::to_string_pretty(data)
         .map_err(|e| PhontrolError::new("json_error", format!("Failed to serialize JSON: {e}")))?;
     s.push('\n');
-    atomic_write_text(path, &s)
+    atomic_write_text_inner(path, &s, false)
+}
+
+pub fn atomic_write_json_private<T: Serialize>(path: &Path, data: &T) -> Result<()> {
+    let mut s = serde_json::to_string_pretty(data)
+        .map_err(|e| PhontrolError::new("json_error", format!("Failed to serialize JSON: {e}")))?;
+    s.push('\n');
+    atomic_write_text_inner(path, &s, true)
 }
 
 pub fn read_json_optional(path: &Path) -> (Option<Value>, bool) {
@@ -168,6 +220,8 @@ pub struct SessionBaseline {
     pub ocr_enabled: bool,
     pub max_elements: Option<usize>,
     pub truncated: bool,
+    #[serde(default)]
+    pub interactive_only: bool,
     pub tree_lines: BTreeMap<String, String>,
     pub ocr_lines: Vec<String>,
 }
@@ -267,6 +321,59 @@ impl DeviceStateStore {
     pub fn mirror_marker_path(&self) -> PathBuf {
         self.state_dir
             .join(format!("{}.mirror.active", self.device_key))
+    }
+
+    pub fn digest_path(&self, cursor: &str) -> Result<PathBuf> {
+        validate_cursor_name(cursor)?;
+        Ok(self
+            .state_dir
+            .join(format!("{}.digest.{cursor}.json", self.device_key)))
+    }
+
+    pub fn load_digest(&self, cursor: &str) -> Result<Option<Value>> {
+        let p = self.digest_path(cursor)?;
+        match fs::read_to_string(&p) {
+            Ok(text) => {
+                let parsed: Value = serde_json::from_str(&text).map_err(|e| {
+                    PhontrolError::new(
+                        "corrupt_cursor",
+                        format!(
+                            "Digest cursor {cursor:?} is corrupt ({e}); pass `--reset` to rebuild it."
+                        ),
+                    )
+                })?;
+                if !parsed.is_object() {
+                    return Err(PhontrolError::new(
+                        "corrupt_cursor",
+                        format!(
+                            "Digest cursor {cursor:?} is not a JSON object; pass `--reset` to rebuild it."
+                        ),
+                    ));
+                }
+                Ok(Some(parsed))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(PhontrolError::new(
+                "io_error",
+                format!("Failed to read digest cursor {cursor:?}: {e}"),
+            )),
+        }
+    }
+
+    pub fn save_digest(&self, cursor: &str, data: &Value) -> Result<()> {
+        let p = self.digest_path(cursor)?;
+        atomic_write_json_private(&p, data)
+    }
+
+    pub fn clear_digest(&self, cursor: &str) -> Result<bool> {
+        let p = self.digest_path(cursor)?;
+        if p.exists() {
+            fs::remove_file(&p).map_err(|e| {
+                PhontrolError::new("io_error", format!("Failed to remove digest cursor: {e}"))
+            })?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Non-mutating read of refs.json for read-only observers (such as `mirror`).
@@ -475,6 +582,7 @@ impl DeviceStateStore {
         ocr_enabled: bool,
         max_elements: Option<usize>,
         truncated: bool,
+        interactive_only: bool,
     ) {
         let mut tree_lines = BTreeMap::new();
         for elem in shown_tree {
@@ -496,6 +604,7 @@ impl DeviceStateStore {
                 ocr_enabled,
                 max_elements,
                 truncated,
+                interactive_only,
                 tree_lines,
                 ocr_lines,
             },
