@@ -61,6 +61,7 @@ fn fill_box(img: &mut RgbImage, x1: u32, y1: u32, x2: u32, y2: u32, color: [u8; 
 }
 
 type ShellHook = Box<dyn Fn(&[String]) -> Option<Result<CmdOutput>>>;
+type SerialHook = Box<dyn Fn(Option<&str>, &[String]) -> Option<Result<CmdOutput>>>;
 
 struct MockAdb {
     endpoint: AdbEndpoint,
@@ -72,6 +73,7 @@ struct MockAdb {
     app_pkg: RefCell<String>,
     rotation: RefCell<i32>,
     hook: Option<ShellHook>,
+    serial_hook: Option<SerialHook>,
 }
 
 impl MockAdb {
@@ -89,6 +91,7 @@ impl MockAdb {
             app_pkg: RefCell::new("com.example.app".to_string()),
             rotation: RefCell::new(0),
             hook: None,
+            serial_hook: None,
         }
     }
 
@@ -102,6 +105,14 @@ impl MockAdb {
         F: Fn(&[String]) -> Option<Result<CmdOutput>> + 'static,
     {
         self.hook = Some(Box::new(f));
+        self
+    }
+
+    fn with_serial_hook<F>(mut self, f: F) -> Self
+    where
+        F: Fn(Option<&str>, &[String]) -> Option<Result<CmdOutput>> + 'static,
+    {
+        self.serial_hook = Some(Box::new(f));
         self
     }
 
@@ -190,7 +201,7 @@ impl AdbClient for MockAdb {
     fn run(
         &self,
         args: &[&str],
-        _serial: Option<&str>,
+        serial: Option<&str>,
         _timeout_sec: f64,
         _check: bool,
     ) -> Result<CmdOutput> {
@@ -200,6 +211,11 @@ impl AdbClient for MockAdb {
             self.pushed
                 .borrow_mut()
                 .push((PathBuf::from(args[1]), args[2].to_string()));
+        }
+        if let Some(ref hook) = self.serial_hook
+            && let Some(res) = hook(serial, &owned)
+        {
+            return res;
         }
         if let Some(ref hook) = self.hook
             && let Some(res) = hook(&owned)
@@ -3008,7 +3024,8 @@ NotificationRecord(0x2: pkg=com.whatsapp user=UserHandle{0} id=201 tag=null)
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names.len(), 25);
+    assert_eq!(tool_names.len(), 26);
+    assert!(tool_names.contains(&"phontrol_devices"));
     assert!(tool_names.contains(&"phontrol_digest"));
     assert!(tool_names.contains(&"phontrol_fill"));
     assert!(tool_names.contains(&"phontrol_find_text"));
@@ -3372,4 +3389,439 @@ fn test_v080_scroll_to_find_text_assert_and_wait_upgrades() {
     )
     .unwrap();
     assert_eq!(blank_scalar_assert["error"]["code"], -32602);
+}
+
+#[test]
+fn test_v090_devices_details_and_aliases() {
+    use phontrol::devices::{
+        alias_list, alias_remove, alias_set, list_devices_report, resolve_device_with_aliases,
+    };
+    use phontrol::fleet::{resolve_fleet_serials_with_aliases, run_fleet_exec};
+    use phontrol::mcp::{McpSession, handle_mcp_request};
+    use phontrol::state::{aliases_path, validate_alias_name};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. Alias name validation
+    assert!(validate_alias_name("tiktok-1").is_ok());
+    assert!(validate_alias_name("qa_phone").is_ok());
+    assert_eq!(validate_alias_name("").unwrap_err().code, "invalid_alias");
+    assert_eq!(
+        validate_alias_name("1phone").unwrap_err().code,
+        "invalid_alias"
+    );
+    assert_eq!(
+        validate_alias_name("../evil").unwrap_err().code,
+        "invalid_alias"
+    );
+    assert_eq!(
+        validate_alias_name("emulator-5554").unwrap_err().code,
+        "invalid_alias"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sdir = tmp.path().join("state090");
+
+    // Dynamic mock device table so we can test USB -> Tailscale Wi-Fi transport switching!
+    let devices_out = Rc::new(RefCell::new(
+        "List of devices attached\nUSB_SER_1           device product:p model:Pixel_8 device:d transport_id:1\n".to_string(),
+    ));
+    let devices_out_c = devices_out.clone();
+    let adb = MockAdb::new().with_hook(move |args| {
+        if args.first().map(String::as_str) == Some("devices") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: devices_out_c.borrow().clone(),
+                stderr: String::new(),
+            }));
+        }
+        let joined = args.join(" ");
+        if joined.contains("getprop ro.serialno") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "HW_PHONE_ALPHA\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("getprop ro.build.version.release") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "14\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("getprop ro.build.version.sdk") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "34\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("getprop ro.product.manufacturer") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "Google\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("getprop ro.product.model") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "Pixel 8\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("ip -o -4 addr show") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "1: lo inet 127.0.0.1/8 scope host lo\n2: wlan0 inet 192.168.1.44/24 scope global wlan0\n3: tailscale0 inet 100.88.12.5/32 scope global tailscale0\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        None
+    });
+
+    // 2. alias_set rejects offline serial by default & rejects serial name collision
+    assert_eq!(
+        alias_set(&adb, &sdir, "qa1", "MISSING_SER", false, 5.0)
+            .unwrap_err()
+            .code,
+        "device_unavailable"
+    );
+    assert_eq!(
+        alias_set(&adb, &sdir, "USB_SER_1", "USB_SER_1", false, 5.0)
+            .unwrap_err()
+            .code,
+        "alias_conflicts_with_serial"
+    );
+
+    // Online alias_set captures hardware_serial + device_key and writes 0600 aliases.json
+    let saved = alias_set(&adb, &sdir, "tiktok-1", "USB_SER_1", false, 5.0).unwrap();
+    assert_eq!(saved["alias"], "tiktok-1");
+    assert_eq!(saved["hardware_serial"], "HW_PHONE_ALPHA");
+    assert_eq!(saved["online"], true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(aliases_path(&sdir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 3. Direct alias resolution & devices --details enrichment
+    let r1 = resolve_device_with_aliases(&adb, Some("tiktok-1"), &sdir, 5.0).unwrap();
+    assert_eq!(r1.serial, "USB_SER_1");
+
+    let basic = list_devices_report(&adb, &sdir, false, 5.0).unwrap();
+    assert_eq!(basic["count"], 1);
+    assert_eq!(basic["devices"][0]["transport"], "usb");
+    assert_eq!(basic["devices"][0]["aliases"], json!(["tiktok-1"]));
+
+    let detailed = list_devices_report(&adb, &sdir, true, 5.0).unwrap();
+    let d0 = &detailed["devices"][0];
+    assert_eq!(d0["hardware_serial"], "HW_PHONE_ALPHA");
+    assert_eq!(d0["android_version"], "14");
+    assert_eq!(d0["sdk_int"], 34);
+    assert_eq!(d0["manufacturer"], "Google");
+    assert_eq!(d0["model"], "Pixel 8");
+    assert_eq!(d0["wifi_ip"], "192.168.1.44");
+    assert_eq!(d0["tailscale_ip"], "100.88.12.5");
+    assert_eq!(d0["battery_pct"], 82);
+    assert_eq!(d0["locked"], false);
+    assert_eq!(d0["lock_known"], true);
+    assert_eq!(d0["aliases"], json!(["tiktok-1"]));
+
+    // 4. Switch phone from USB -> Tailscale TCP: alias auto-resolves via hardware_serial!
+    *devices_out.borrow_mut() =
+        "List of devices attached\n100.88.12.5:5555           device product:p model:Pixel_8 device:d transport_id:2\n".to_string();
+    let r_tcp = resolve_device_with_aliases(&adb, Some("tiktok-1"), &sdir, 5.0).unwrap();
+    assert_eq!(r_tcp.serial, "100.88.12.5:5555");
+
+    let al = alias_list(&adb, &sdir).unwrap();
+    assert_eq!(al["count"], 1);
+    assert_eq!(al["aliases"][0]["online"], true);
+    assert_eq!(al["aliases"][0]["resolved_serial"], "100.88.12.5:5555");
+
+    let det_tcp = list_devices_report(&adb, &sdir, true, 5.0).unwrap();
+    assert_eq!(det_tcp["devices"][0]["transport"], "tcp");
+    assert_eq!(det_tcp["devices"][0]["aliases"], json!(["tiktok-1"]));
+
+    // 5. Fleet resolves aliases & blocks `alias` inside `fleet exec`
+    let ftargets = resolve_fleet_serials_with_aliases(&adb, Some("tiktok-1"), Some(&sdir)).unwrap();
+    assert_eq!(ftargets, vec!["100.88.12.5:5555".to_string()]);
+    assert_eq!(
+        run_fleet_exec(&ftargets, &["alias".into(), "list".into()], None, 5.0)
+            .unwrap_err()
+            .code,
+        "unsupported_fleet_command"
+    );
+
+    // 6. alias_remove & missing error & corrupt aliases.json fail-closed
+    let rm = alias_remove(&sdir, "tiktok-1", 5.0).unwrap();
+    assert_eq!(rm["removed"], true);
+    assert_eq!(
+        alias_remove(&sdir, "tiktok-1", 5.0).unwrap_err().code,
+        "alias_not_found"
+    );
+    std::fs::write(aliases_path(&sdir), "{not valid json").unwrap();
+    assert_eq!(
+        resolve_device_with_aliases(&adb, Some("tiktok-1"), &sdir, 5.0)
+            .unwrap_err()
+            .code,
+        "corrupt_aliases"
+    );
+
+    // 7. MCP phontrol_devices validates `details` boolean strictly before touching ADB
+    let mut sess = McpSession::default();
+    let _ = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        None,
+        None,
+        5.0,
+    );
+    let bad_devs = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "phontrol_devices", "arguments": {"details": "yes"}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(bad_devs["error"]["code"], -32602);
+}
+
+#[test]
+fn test_v090_codex_security_and_edge_regressions() {
+    use phontrol::devices::{
+        alias_list, alias_set, list_devices_report, resolve_device_with_aliases,
+        resolve_device_with_aliases_mode,
+    };
+    use phontrol::errors::PhontrolError;
+    use phontrol::state::{DeviceStateStore, aliases_path, lock_aliases};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sdir = tmp.path().join("state_codex_090");
+
+    // Dynamic inventory + per-serial hardware_serial map + optional ADB failure switch.
+    let devices_out = Rc::new(RefCell::new(
+        "List of devices attached\n100.88.12.5:5555\tdevice product:p model:Pixel_8 device:d transport_id:1\n".to_string(),
+    ));
+    let hw_map = Rc::new(RefCell::new(HashMap::<String, (String, String)>::from([(
+        "100.88.12.5:5555".to_string(),
+        ("default".to_string(), "HW_BOOT_ALPHA".to_string()),
+    )])));
+    let fail_adb = Rc::new(RefCell::new(false));
+    let ip_out = Rc::new(RefCell::new(
+        "1: lo inet 127.0.0.1/8 scope host lo\n2: eth0 inet 10.0.0.9/24 scope global eth0\n3: wlan0 inet 192.168.50.11/24 scope global wlan0\n4: tailscale0 inet 100.88.12.5/32 scope global tailscale0\n".to_string(),
+    ));
+
+    let devices_out_c = devices_out.clone();
+    let hw_map_c = hw_map.clone();
+    let fail_adb_c = fail_adb.clone();
+    let ip_out_c = ip_out.clone();
+
+    let adb = MockAdb::new().with_serial_hook(move |serial, args| {
+        if *fail_adb_c.borrow() {
+            return Some(Err(PhontrolError::device(
+                "adb_error",
+                "mock adb server offline",
+            )));
+        }
+        if args.first().map(String::as_str) == Some("devices") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: devices_out_c.borrow().clone(),
+                stderr: String::new(),
+            }));
+        }
+        let target_serial = serial.unwrap_or_default().to_string();
+        let joined = args.join(" ");
+        if joined.contains("getprop ro.serialno") {
+            let val = hw_map_c
+                .borrow()
+                .get(&target_serial)
+                .map(|(p, _)| p.clone())
+                .unwrap_or_default();
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: format!("{val}\n"),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("getprop ro.boot.serialno") {
+            let val = hw_map_c
+                .borrow()
+                .get(&target_serial)
+                .map(|(_, b)| b.clone())
+                .unwrap_or_default();
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: format!("{val}\n"),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("ip -o -4 addr show") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: ip_out_c.borrow().clone(),
+                stderr: String::new(),
+            }));
+        }
+        None
+    });
+
+    // Medium #1: ro.serialno="default" falls back to ro.boot.serialno consistently everywhere.
+    let saved = alias_set(&adb, &sdir, "alpha", "100.88.12.5:5555", false, 5.0).unwrap();
+    assert_eq!(saved["hardware_serial"], "HW_BOOT_ALPHA");
+    let resolved = resolve_device_with_aliases(&adb, Some("alpha"), &sdir, 5.0).unwrap();
+    assert_eq!(resolved.hardware_serial, "HW_BOOT_ALPHA");
+    let det = list_devices_report(&adb, &sdir, true, 5.0).unwrap();
+    assert_eq!(det["devices"][0]["hardware_serial"], "HW_BOOT_ALPHA");
+    assert_eq!(det["devices"][0]["wifi_ip"], "192.168.50.11"); // eth0 ignored, wlan0 picked
+
+    // High #1: Reused TCP IP:port now occupied by a DIFFERENT phone MUST NOT match alias `alpha`!
+    hw_map.borrow_mut().insert(
+        "100.88.12.5:5555".to_string(),
+        ("HW_PHONE_BETA".to_string(), String::new()),
+    );
+    assert_eq!(
+        resolve_device_with_aliases(&adb, Some("alpha"), &sdir, 5.0)
+            .unwrap_err()
+            .code,
+        "device_unavailable"
+    );
+    let al_reused = alias_list(&adb, &sdir).unwrap();
+    assert_eq!(al_reused["aliases"][0]["status"], "offline");
+    assert_eq!(al_reused["aliases"][0]["online"], false);
+    let det_reused = list_devices_report(&adb, &sdir, true, 5.0).unwrap();
+    assert_eq!(det_reused["devices"][0]["aliases"], json!([]));
+
+    // High #2: Duplicate hardware_serial across two online transports MUST fail closed (`alias_ambiguous`).
+    *devices_out.borrow_mut() = concat!(
+        "List of devices attached\n",
+        "USB_ALPHA\tdevice product:p model:Pixel_8 device:d transport_id:1\n",
+        "100.88.12.5:5555\tdevice product:p model:Pixel_8 device:d transport_id:2\n",
+    )
+    .to_string();
+    hw_map.borrow_mut().insert(
+        "USB_ALPHA".to_string(),
+        ("HW_BOOT_ALPHA".to_string(), String::new()),
+    );
+    hw_map.borrow_mut().insert(
+        "100.88.12.5:5555".to_string(),
+        ("HW_BOOT_ALPHA".to_string(), String::new()),
+    );
+    assert_eq!(
+        resolve_device_with_aliases(&adb, Some("alpha"), &sdir, 5.0)
+            .unwrap_err()
+            .code,
+        "alias_ambiguous"
+    );
+    let al_amb = alias_list(&adb, &sdir).unwrap();
+    assert_eq!(al_amb["aliases"][0]["status"], "ambiguous");
+    assert_eq!(al_amb["aliases"][0]["online"], false);
+    assert!(al_amb["aliases"][0]["resolved_serial"].is_null());
+    assert_eq!(
+        al_amb["aliases"][0]["candidates"],
+        json!(["100.88.12.5:5555", "USB_ALPHA"])
+    );
+    let det_amb = list_devices_report(&adb, &sdir, true, 5.0).unwrap();
+    assert_eq!(det_amb["devices"][0]["aliases"], json!([]));
+    assert_eq!(det_amb["devices"][1]["aliases"], json!([]));
+
+    // High #3: exact_serial_only rejects disconnected concrete serial without falling through to alias;
+    // attached offline serial colliding with an alias fails with device_unavailable instead of jumping!
+    *devices_out.borrow_mut() = concat!(
+        "List of devices attached\n",
+        "alpha\toffline product:p model:Pixel_8 device:d transport_id:3\n",
+        "USB_ALPHA\tdevice product:p model:Pixel_8 device:d transport_id:1\n",
+    )
+    .to_string();
+    assert_eq!(
+        resolve_device_with_aliases(&adb, Some("alpha"), &sdir, 5.0)
+            .unwrap_err()
+            .code,
+        "device_unavailable"
+    );
+    *devices_out.borrow_mut() =
+        "List of devices attached\nUSB_ALPHA\tdevice product:p model:Pixel_8 device:d transport_id:1\n"
+            .to_string();
+    assert_eq!(
+        resolve_device_with_aliases_mode(&adb, Some("alpha"), &sdir, 5.0, true)
+            .unwrap_err()
+            .code,
+        "device_unavailable"
+    );
+
+    // Medium #5: blank serial_flag ("   ") falls back to default selection (single online device).
+    let blank_res = resolve_device_with_aliases(&adb, Some("   "), &sdir, 5.0).unwrap();
+    assert_eq!(blank_res.serial, "USB_ALPHA");
+
+    // Medium #6: alias_list reports status="unknown" + adb_available=false on ADB failure,
+    // and alias_set --allow-offline on the same serial preserves existing hardware_serial.
+    *fail_adb.borrow_mut() = true;
+    let al_unk = alias_list(&adb, &sdir).unwrap();
+    assert_eq!(al_unk["adb_available"], false);
+    assert_eq!(al_unk["aliases"][0]["status"], "unknown");
+    assert!(al_unk["aliases"][0]["online"].is_null());
+    *fail_adb.borrow_mut() = false;
+
+    *devices_out.borrow_mut() = "List of devices attached\n".to_string();
+    let kept = alias_set(&adb, &sdir, "alpha", "100.88.12.5:5555", true, 5.0).unwrap();
+    assert_eq!(kept["online"], false);
+    assert_eq!(kept["hardware_serial"], "HW_BOOT_ALPHA");
+
+    // Low #1: emulator-5554 classified as "emulator", and wifi_ip is null when only eth0 exists.
+    *devices_out.borrow_mut() =
+        "List of devices attached\nemulator-5554\tdevice product:sdk model:Emulator device:emu transport_id:9\n"
+            .to_string();
+    *ip_out.borrow_mut() = "1: lo inet 127.0.0.1/8\n2: eth0 inet 10.0.2.15/24\n".to_string();
+    let emu_det = list_devices_report(&adb, &sdir, true, 5.0).unwrap();
+    assert_eq!(emu_det["devices"][0]["transport"], "emulator");
+    assert!(emu_det["devices"][0]["wifi_ip"].is_null());
+
+    // Medium #7: non-finite / out-of-range lock_timeout rejected cleanly in both lock_aliases and DeviceStateStore::lock.
+    assert_eq!(
+        lock_aliases(&sdir, f64::INFINITY).unwrap_err().code,
+        "invalid_lock_timeout"
+    );
+    assert_eq!(
+        lock_aliases(&sdir, f64::NAN).unwrap_err().code,
+        "invalid_lock_timeout"
+    );
+    let store = DeviceStateStore::new(sdir.clone(), "tr_0123456789abcdef").unwrap();
+    assert_eq!(
+        store.lock(f64::INFINITY).unwrap_err().code,
+        "invalid_lock_timeout"
+    );
+    assert_eq!(store.lock(0.0).unwrap_err().code, "invalid_lock_timeout");
+
+    // Medium #2 & #3: duplicate JSON keys rejected with corrupt_aliases; loose Unix perms rejected with unsafe_alias_permissions.
+    let apath = aliases_path(&sdir);
+    std::fs::write(&apath, r#"{"dup":{"serial":"S1"},"dup":{"serial":"S2"}}"#).unwrap();
+    assert_eq!(
+        resolve_device_with_aliases(&adb, Some("dup"), &sdir, 5.0)
+            .unwrap_err()
+            .code,
+        "corrupt_aliases"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&apath, r#"{"okname":{"serial":"S1"}}"#).unwrap();
+        std::fs::set_permissions(&apath, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            resolve_device_with_aliases(&adb, Some("okname"), &sdir, 5.0)
+                .unwrap_err()
+                .code,
+            "unsafe_alias_permissions"
+        );
+    }
 }

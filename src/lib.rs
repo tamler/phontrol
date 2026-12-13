@@ -5,6 +5,7 @@ pub mod cli;
 pub mod comms;
 pub mod conditions;
 pub mod dashcam;
+pub mod devices;
 pub mod diagnostics;
 pub mod digest;
 pub mod doctor;

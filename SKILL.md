@@ -11,8 +11,10 @@ Use `phontrol` to operate dedicated Android phones from the shell. It has no int
 
 ## Core Loop
 
-1. Inspect setup & screen:
+1. Discover phones, inspect setup & screen:
    ```bash
+   phontrol devices --details   # list phones with hardware_serial, Android version, IPs, battery, aliases
+   phontrol alias set phone1 <serial>  # friendly local alias (follows phone across USB <-> Tailscale)
    phontrol doctor              # check native ADB TCP/CLI, transport security, auth, lock, IME, u2, OCR
    phontrol setup               # one-time SHA-256 verified install of optional Unicode IME & u2 server
    phontrol status
@@ -74,5 +76,5 @@ Use `phontrol` to operate dedicated Android phones from the shell. It has no int
 - **Wireless/Tailscale & general controls:**
   - `phontrol wifi enable --tailscale` selects the phone's `tailscale0` (`100.64.0.0/10`) IP (return to USB with `phontrol wifi disable`).
   - `phontrol rotate <portrait|landscape|auto>`, `phontrol theme <light|dark|auto>`, `phontrol clipboard get|set`, `phontrol open <url|deeplink>`.
-  - Target a specific phone with `-s <serial>` or `PHONTROL_SERIAL`; pass `--json` to any command for a machine-readable envelope; `phontrol mcp` exposes an opt-in stdio MCP server for MCP-only clients.
+  - Target a specific phone with `-s <serial_or_alias>` or `PHONTROL_SERIAL` (manage aliases with `phontrol alias set|list|remove`); pass `--json` to any command for a machine-readable envelope; `phontrol mcp` exposes an opt-in stdio MCP server for MCP-only clients.
   - If a ref fails with exit code `2` (`stale_ref`), re-run `phontrol screen` and use the fresh ref.

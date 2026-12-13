@@ -1,9 +1,13 @@
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use crate::adb::{
     AdbClient, RealAdb, classify_host_security, find_adb_binary, resolve_adb_endpoint,
 };
+use crate::devices::resolve_device_with_aliases;
 use crate::ocr::probe_ocr_backend;
+use crate::state::resolve_state_dir;
 use crate::u2::{U2_IME_ID, u2_ping};
 
 fn find_in_path(name: &str) -> Option<String> {
@@ -18,6 +22,11 @@ fn find_in_path(name: &str) -> Option<String> {
 }
 
 pub fn run_doctor(serial_flag: Option<&str>) -> Value {
+    let sdir = resolve_state_dir(None);
+    run_doctor_with_state_dir(serial_flag, &sdir)
+}
+
+pub fn run_doctor_with_state_dir(serial_flag: Option<&str>, state_dir: &Path) -> Value {
     let mut checks: Vec<Value> = Vec::new();
     let mut add = |name: &str, status: &str, detail: String| {
         checks.push(json!({ "name": name, "status": status, "detail": detail }));
@@ -148,24 +157,23 @@ pub fn run_doctor(serial_flag: Option<&str>) -> Value {
                             .filter(|s| !s.is_empty())
                     });
                 let target_serial = if let Some(ref req) = requested {
-                    if online.iter().any(|d| d.serial == *req) {
-                        add("devices", "pass", format!("requested {req} online"));
-                        Some(req.clone())
-                    } else {
-                        let states = devices
-                            .iter()
-                            .map(|d| format!("{} ({})", d.serial, d.state))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        add(
-                            "devices",
-                            "fail",
-                            format!(
-                                "requested device {req:?} not online (attached: {})",
-                                if states.is_empty() { "none" } else { &states }
-                            ),
-                        );
-                        None
+                    match resolve_device_with_aliases(adb, Some(req), state_dir, 8.0) {
+                        Ok(resolved) => {
+                            if resolved.serial == *req {
+                                add("devices", "pass", format!("requested {req} online"));
+                            } else {
+                                add(
+                                    "devices",
+                                    "pass",
+                                    format!("requested alias {req} -> {} online", resolved.serial),
+                                );
+                            }
+                            Some(resolved.serial)
+                        }
+                        Err(e) => {
+                            add("devices", "fail", e.message);
+                            None
+                        }
                     }
                 } else if online.is_empty() {
                     let msg = if devices.is_empty() {

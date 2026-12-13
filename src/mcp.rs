@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 use crate::adb::{AdbClient, RealAdb, validate_package_name};
 use crate::browser::{DEFAULT_CHROME_SOCKET, browser_eval, browser_extract, browser_open};
 use crate::comms::{contacts_list, sms_list};
+use crate::devices::{list_devices_report_parallel, resolve_device_with_aliases};
 use crate::digest::{DigestOptions, parse_pkg_filters, run_digest, validate_digest_options};
-use crate::doctor::run_doctor;
+use crate::doctor::run_doctor_with_state_dir;
 use crate::driver::PhoneDriver;
 use crate::errors::{PhontrolError, Result};
 use crate::intents::share_content;
@@ -21,6 +22,16 @@ const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 
 pub fn mcp_tools_schema() -> Value {
     json!([
+        {
+            "name": "phontrol_devices",
+            "description": "List attached Android devices with optional --details (hardware_serial, device_key, Android version, IPs, battery, aliases).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "details": { "type": "boolean", "default": false }
+                }
+            }
+        },
         {
             "name": "phontrol_doctor",
             "description": "Zero-mutation check of ADB, device authorization, screen lock, IME, u2 server, and OCR.",
@@ -401,6 +412,7 @@ pub fn mcp_tools_schema() -> Value {
 }
 
 const KNOWN_TOOLS: &[&str] = &[
+    "phontrol_devices",
     "phontrol_doctor",
     "phontrol_screen",
     "phontrol_tap",
@@ -555,14 +567,30 @@ fn dispatch_mcp_tool(
     };
 
     let serial_override = match opt_str(obj, "serial") {
-        Ok(s) => s,
+        Ok(s) => s.map(str::trim).filter(|s| !s.is_empty()),
         Err(e) => return McpCallOutcome::InvalidParams(e),
     };
     let serial = serial_override.or(default_serial);
 
     // Pre-validate all tool arguments BEFORE touching ADB or acquiring any device lock!
     if name == "phontrol_doctor" {
-        return McpCallOutcome::Ok(run_doctor(serial));
+        let sdir = resolve_state_dir(state_dir);
+        return McpCallOutcome::Ok(run_doctor_with_state_dir(serial, &sdir));
+    }
+    if name == "phontrol_devices" {
+        let details = match opt_bool(obj, "details", false) {
+            Ok(b) => b,
+            Err(e) => return McpCallOutcome::InvalidParams(e),
+        };
+        let adb = match RealAdb::new() {
+            Ok(a) => a,
+            Err(e) => return McpCallOutcome::ExecError(e),
+        };
+        let sdir = resolve_state_dir(state_dir);
+        return match list_devices_report_parallel(&adb, &sdir, details, 10.0) {
+            Ok(data) => McpCallOutcome::Ok(data),
+            Err(e) => McpCallOutcome::ExecError(e),
+        };
     }
 
     // Validate per-tool arguments strictly.
@@ -954,11 +982,11 @@ fn dispatch_mcp_tool(
         Ok(a) => a,
         Err(e) => return McpCallOutcome::ExecError(e),
     };
-    let dev = match adb.resolve_device(serial, 10.0) {
+    let sdir = resolve_state_dir(state_dir);
+    let dev = match resolve_device_with_aliases(&adb, serial, &sdir, 10.0) {
         Ok(d) => d,
         Err(e) => return McpCallOutcome::ExecError(e),
     };
-    let sdir = resolve_state_dir(state_dir);
     let store = match DeviceStateStore::new(sdir, &dev.device_key) {
         Ok(s) => s,
         Err(e) => return McpCallOutcome::ExecError(e),

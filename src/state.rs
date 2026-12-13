@@ -80,6 +80,223 @@ pub fn validate_cursor_name(cursor: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AliasEntry {
+    pub serial: String,
+    #[serde(default)]
+    pub hardware_serial: String,
+    #[serde(default)]
+    pub device_key: String,
+    #[serde(default)]
+    pub updated_at: f64,
+}
+
+pub fn validate_alias_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 48
+        || !bytes[0].is_ascii_alphabetic()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(PhontrolError::validation(
+            "invalid_alias",
+            format!(
+                "Invalid alias name {name:?}; start with an ASCII letter and use 1..=48 ASCII letters, digits, '_' or '-'."
+            ),
+        ));
+    }
+    if name.to_ascii_lowercase().starts_with("emulator-") {
+        return Err(PhontrolError::validation(
+            "invalid_alias",
+            "Alias names cannot start with 'emulator-' (reserved for ADB emulators).",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_target_serial(serial: &str) -> Result<()> {
+    let clean = serial.trim();
+    if clean.is_empty()
+        || clean != serial
+        || clean.len() > 128
+        || clean.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(PhontrolError::validation(
+            "invalid_serial",
+            "Target device serial must be a non-empty token without whitespace or control characters.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn aliases_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("aliases.json")
+}
+
+pub fn lock_aliases(state_dir: &Path, timeout_sec: f64) -> Result<LockGuard> {
+    if !timeout_sec.is_finite() || !(0.1..=3600.0).contains(&timeout_sec) {
+        return Err(PhontrolError::validation(
+            "invalid_lock_timeout",
+            "--lock-timeout must be a finite number in 0.1..=3600 seconds.",
+        ));
+    }
+    fs::create_dir_all(state_dir).map_err(|e| {
+        PhontrolError::new(
+            "io_error",
+            format!("Failed to create state dir {}: {e}", state_dir.display()),
+        )
+    })?;
+    let lock_path = state_dir.join("aliases.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            PhontrolError::new(
+                "io_error",
+                format!("Failed to open alias lock {}: {e}", lock_path.display()),
+            )
+        })?;
+    let wait_dur = Duration::from_secs_f64(timeout_sec);
+    let deadline = Instant::now().checked_add(wait_dur).ok_or_else(|| {
+        PhontrolError::validation("invalid_lock_timeout", "--lock-timeout overflowed clock.")
+    })?;
+    let contended_os = fs2::lock_contended_error().raw_os_error();
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(LockGuard { file }),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || (contended_os.is_some() && e.raw_os_error() == contended_os) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(PhontrolError::new(
+                        "lock_timeout",
+                        format!("Timed out waiting {timeout_sec:.1}s for aliases lock."),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                return Err(PhontrolError::new(
+                    "io_error",
+                    format!("Failed to acquire alias lock {}: {e}", lock_path.display()),
+                ));
+            }
+        }
+    }
+}
+
+struct StrictAliasMap(BTreeMap<String, AliasEntry>);
+
+impl<'de> serde::Deserialize<'de> for StrictAliasMap {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct AliasMapVisitor;
+        impl<'de> serde::de::Visitor<'de> for AliasMapVisitor {
+            type Value = StrictAliasMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a JSON object mapping alias names to AliasEntry records")
+            }
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<String, AliasEntry>()? {
+                    if let Err(e) = validate_alias_name(&k) {
+                        return Err(serde::de::Error::custom(e.message));
+                    }
+                    if let Err(e) = validate_target_serial(&v.serial) {
+                        return Err(serde::de::Error::custom(format!(
+                            "alias {k:?}: {}",
+                            e.message
+                        )));
+                    }
+                    if out.insert(k.clone(), v).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate alias key {k:?}"
+                        )));
+                    }
+                }
+                Ok(StrictAliasMap(out))
+            }
+        }
+        deserializer.deserialize_map(AliasMapVisitor)
+    }
+}
+
+pub fn load_aliases(state_dir: &Path) -> Result<BTreeMap<String, AliasEntry>> {
+    use std::io::Read;
+    let p = aliases_path(state_dir);
+    let mut fh = match File::open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => {
+            return Err(PhontrolError::new(
+                "io_error",
+                format!("Failed to read alias store {}: {e}", p.display()),
+            ));
+        }
+    };
+    let meta = fh.metadata().map_err(|e| {
+        PhontrolError::new(
+            "io_error",
+            format!("Failed to stat alias store {}: {e}", p.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(PhontrolError::new(
+            "corrupt_aliases",
+            format!("Alias store {} must be a regular file.", p.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(PhontrolError::new(
+                "unsafe_alias_permissions",
+                format!(
+                    "Alias store {} has unsafe permissions {:04o}; run `chmod 600 {}` before continuing.",
+                    p.display(),
+                    mode,
+                    p.display()
+                ),
+            ));
+        }
+    }
+    let mut text = String::new();
+    fh.read_to_string(&mut text).map_err(|e| {
+        PhontrolError::new(
+            "io_error",
+            format!("Failed to read alias store {}: {e}", p.display()),
+        )
+    })?;
+    let parsed: StrictAliasMap = serde_json::from_str(&text).map_err(|e| {
+        PhontrolError::new(
+            "corrupt_aliases",
+            format!(
+                "Alias store {} is corrupt ({e}); fix or remove the file to continue.",
+                p.display()
+            ),
+        )
+    })?;
+    Ok(parsed.0)
+}
+
+pub fn save_aliases(state_dir: &Path, aliases: &BTreeMap<String, AliasEntry>) -> Result<()> {
+    let p = aliases_path(state_dir);
+    atomic_write_json_private(&p, aliases)
+}
+
 fn atomic_write_text_inner(path: &Path, text: &str, private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
@@ -254,6 +471,7 @@ impl RefsState {
     }
 }
 
+#[derive(Debug)]
 pub struct LockGuard {
     file: File,
 }
@@ -404,6 +622,12 @@ impl DeviceStateStore {
     }
 
     pub fn lock(&self, timeout_sec: f64) -> Result<LockGuard> {
+        if !timeout_sec.is_finite() || !(0.1..=3600.0).contains(&timeout_sec) {
+            return Err(PhontrolError::validation(
+                "invalid_lock_timeout",
+                "--lock-timeout must be a finite number in 0.1..=3600 seconds.",
+            ));
+        }
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -414,11 +638,22 @@ impl DeviceStateStore {
                 PhontrolError::new("io_error", format!("Failed to open lock file: {e}"))
             })?;
 
-        let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec.max(0.0));
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs_f64(timeout_sec))
+            .ok_or_else(|| {
+                PhontrolError::validation(
+                    "invalid_lock_timeout",
+                    "--lock-timeout overflowed clock.",
+                )
+            })?;
+        let contended_os = fs2::lock_contended_error().raw_os_error();
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) => return Ok(LockGuard { file }),
-                Err(_) => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || (contended_os.is_some() && e.raw_os_error() == contended_os) =>
+                {
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(PhontrolError::new(
@@ -434,6 +669,12 @@ impl DeviceStateStore {
                         rem.min(Duration::from_millis(50))
                             .max(Duration::from_millis(5)),
                     );
+                }
+                Err(e) => {
+                    return Err(PhontrolError::new(
+                        "io_error",
+                        format!("Failed to acquire device lock ({}): {e}", self.device_key),
+                    ));
                 }
             }
         }

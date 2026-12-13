@@ -2,6 +2,14 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.9.0] - 2026-12-13
+
+### Added — Device Identity & Local Aliases
+- **`phontrol devices --details` (`src/devices.rs`):** Parallel bounded-pool device enrichment reporting `hardware_serial` (unified `ro.serialno` / `ro.boot.serialno` placeholder filtering), `device_key`, `android_version`, `sdk_int`, `manufacturer`, `model`, `transport` (`usb`/`tcp`/`emulator`), `wifi_ip` (validated `wlan*` IPv4), `tailscale_ip` (`tailscale0` `100.64.0.0/10`), `battery_pct`, `locked`, `lock_known`, `app_pkg`, and unambiguously matched `aliases`.
+- **`phontrol alias <set|list|remove>` (`src/devices.rs`, `src/state.rs`):** Private (`0600`) local alias store (`<state_dir>/aliases.json`) with duplicate-key & Unix permission validation, transparent resolution across `-s/--serial`, `PHONTROL_SERIAL`, `doctor`, `fleet --serials`, and `mcp`, and hardware-serial verification so aliases seamlessly follow phones across USB <-> Tailscale transport switches while blocking reused-IP hijacks and failing closed (`alias_ambiguous`) on duplicate hardware serials.
+- **Fleet & Selector Hardening:** Attached ADB serials in any state (`device`/`offline`/`unauthorized`) always win over colliding aliases; `fleet exec` pins concrete serials via `PHONTROL_EXACT_SERIAL=1` and blocks nested `alias` commands; blank `-s` / MCP `serial` overrides normalize cleanly; `--lock-timeout` rejects non-finite / out-of-range values with `checked_add` and contention-only retry; plain CLI output sanitizes terminal control chars across `devices`, `alias`, `doctor`, and stderr errors.
+- **MCP Parity:** Added `phontrol_devices` (26 strictly validated MCP tools) and transparent alias resolution.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added — Universal Navigation, Search & Assert Primitives

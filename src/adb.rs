@@ -13,7 +13,41 @@ use sha2::{Digest, Sha256};
 
 use crate::errors::{PhontrolError, Result};
 
-const PLACEHOLDER_SERIALS: &[&str] = &["", "unknown", "0123456789abcdef", "emulator"];
+pub const PLACEHOLDER_SERIALS: &[&str] = &[
+    "",
+    "unknown",
+    "0123456789abcdef",
+    "1234567890abcdef",
+    "0000000000000000",
+    "emulator",
+    "default",
+    "none",
+    "null",
+];
+
+pub fn is_placeholder_serial(raw: &str) -> bool {
+    let cleaned = raw.trim();
+    cleaned.is_empty() || PLACEHOLDER_SERIALS.contains(&cleaned.to_ascii_lowercase().as_str())
+}
+
+pub fn read_validated_hardware_serial<A: AdbClient + ?Sized>(
+    adb: &A,
+    serial: &str,
+    timeout_sec: f64,
+) -> String {
+    let prop_to = timeout_sec.min(5.0);
+    let primary = adb.getprop(serial, "ro.serialno", prop_to);
+    let p_clean = primary.trim();
+    if !is_placeholder_serial(p_clean) {
+        return p_clean.to_string();
+    }
+    let fallback = adb.getprop(serial, "ro.boot.serialno", prop_to);
+    let f_clean = fallback.trim();
+    if !is_placeholder_serial(f_clean) {
+        return f_clean.to_string();
+    }
+    String::new()
+}
 
 pub fn stayon_to_raw(mode: &str) -> Option<&'static str> {
     match mode {
@@ -253,8 +287,7 @@ pub fn classify_host_security(host: &str) -> &'static str {
 
 pub fn compute_device_key(hw_serial: &str, transport_serial: &str) -> (String, bool) {
     let cleaned = hw_serial.trim();
-    let low = cleaned.to_lowercase();
-    let hw_available = !cleaned.is_empty() && !PLACEHOLDER_SERIALS.contains(&low.as_str());
+    let hw_available = !is_placeholder_serial(cleaned);
     let (prefix, material) = if hw_available {
         ("hw_", cleaned)
     } else {
@@ -462,11 +495,7 @@ pub trait AdbClient {
             online[0].serial.clone()
         };
 
-        let prop_to = timeout_sec.min(5.0);
-        let mut hw = self.getprop(&chosen, "ro.serialno", prop_to);
-        if hw.is_empty() || PLACEHOLDER_SERIALS.contains(&hw.to_lowercase().as_str()) {
-            hw = self.getprop(&chosen, "ro.boot.serialno", prop_to);
-        }
+        let hw = read_validated_hardware_serial(self, &chosen, timeout_sec);
         let (device_key, hw_available) = compute_device_key(&hw, &chosen);
         Ok(ResolvedDevice {
             serial: chosen,

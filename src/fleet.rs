@@ -13,6 +13,7 @@ use crate::adb::{AdbClient, RealAdb};
 use crate::batch::{execute_batch, parse_batch_document};
 use crate::cli::{BrowserCmd, Cli, Commands, MacroCmd, RecordCmd, SessionCmd};
 use crate::conditions::battery_status;
+use crate::devices::resolve_selector_to_serial;
 use crate::driver::PhoneDriver;
 use crate::errors::{PhontrolError, Result};
 use crate::state::DeviceStateStore;
@@ -38,6 +39,14 @@ pub fn resolve_fleet_serials(
     adb: &dyn AdbClient,
     serials_csv: Option<&str>,
 ) -> Result<Vec<String>> {
+    resolve_fleet_serials_with_aliases(adb, serials_csv, None)
+}
+
+pub fn resolve_fleet_serials_with_aliases(
+    adb: &dyn AdbClient,
+    serials_csv: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Result<Vec<String>> {
     let devices = adb.list_devices(10.0)?;
     let online: Vec<String> = devices
         .into_iter()
@@ -58,8 +67,14 @@ pub fn resolve_fleet_serials(
                 "--serials cannot be empty.",
             ));
         }
+        let mut resolved_list = Vec::with_capacity(wanted.len());
         for s in &wanted {
-            if !online.contains(s) {
+            if online.contains(s) {
+                resolved_list.push(s.clone());
+            } else if let Some(sdir) = state_dir {
+                let concrete = resolve_selector_to_serial(adb, s, sdir, 8.0)?;
+                resolved_list.push(concrete);
+            } else {
                 return Err(PhontrolError::device(
                     "device_unavailable",
                     format!(
@@ -69,7 +84,7 @@ pub fn resolve_fleet_serials(
                 ));
             }
         }
-        wanted
+        resolved_list
     } else {
         if online.is_empty() {
             return Err(PhontrolError::device(
@@ -378,6 +393,12 @@ fn validate_fleet_exec_args(sub_args: &[String], multi_device: bool) -> Result<(
                 "Cannot nest `fleet` inside `fleet exec`.",
             ));
         }
+        Commands::Alias { .. } => {
+            return Err(PhontrolError::validation(
+                "unsupported_fleet_command",
+                "Cannot run host-global `alias` management inside `fleet exec`.",
+            ));
+        }
         Commands::Mcp
         | Commands::Mirror(_)
         | Commands::Browser {
@@ -468,7 +489,8 @@ pub fn run_fleet_exec(
             .collect();
 
         let mut cmd = Command::new(&exe);
-        cmd.arg("-s")
+        cmd.env("PHONTROL_EXACT_SERIAL", "1")
+            .arg("-s")
             .arg(ser)
             .arg("--json")
             .arg("--lock-timeout")

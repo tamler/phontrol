@@ -98,6 +98,17 @@ phontrol skill install --target both
 
 </details>
 
+## What's New in `v0.9.0` — Device Identity & Local Aliases
+
+1. **Rich Device Discovery (`phontrol devices --details`):**
+   - Parallel device enrichment returning `hardware_serial`, stable `device_key`, `android_version`, `sdk_int`, `manufacturer`, `model`, `transport` (`usb`/`tcp`/`emulator`), `wifi_ip` (validated `wlan*` IPv4), `tailscale_ip` (`tailscale0` `100.64.0.0/10`), `battery_pct`, `locked`, `lock_known`, foreground `app_pkg`, and unambiguously matched `aliases`.
+2. **Local Device Aliases (`phontrol alias <set|list|remove>`):**
+   - Name phones once (`phontrol alias set tiktok-1 <serial>`) and target them everywhere via `-s tiktok-1`, `PHONTROL_SERIAL=tiktok-1`, `phontrol doctor -s tiktok-1`, `phontrol fleet status --serials tiktok-1,qa-2`, and `phontrol mcp`.
+   - Stored locally in `<state_dir>/aliases.json` (`0600` permissions, scoped by `--state-dir`, strict duplicate-key & permission validation).
+   - **Verified transport following & fail-closed identity:** Records `hardware_serial` (`ro.serialno` with unified placeholder fallback to `ro.boot.serialno`) so an alias seamlessly follows a phone from USB to Tailscale Wi-Fi (`100.x.y.z:5555`), blocks hijacked/reused TCP `IP:port` endpoints whose `hardware_serial` no longer matches, and fails closed (`alias_ambiguous`) whenever multiple online transports report the same `hardware_serial`.
+   - **Explicit precedence:** `-s/--serial` overrides `PHONTROL_SERIAL`; any attached ADB serial (online, offline, or unauthorized) always wins over a colliding alias; omitting `--serials` on `phontrol fleet` continues to target all online phones even when `PHONTROL_SERIAL` is set; `fleet exec` children pin exact concrete serials (`PHONTROL_EXACT_SERIAL=1`).
+3. **MCP Parity:** Added `phontrol_devices` (26 strictly validated MCP tools) and transparent alias resolution across MCP tool calls.
+
 ## What's New in `v0.8.0` — Universal Navigation, Search & Assert Primitives
 
 1. **1-Turn Scroll-Until-Found (`phontrol scroll-to <query>`):**
@@ -216,10 +227,19 @@ phontrol wait --change --crop 0,120,720,300 --timeout 60
 phontrol otp --since-now --timeout 30
 ```
 
-### Parallel Fleet & Zero-Token Macros
+### Parallel Fleet, Aliases & Zero-Token Macros
 ```bash
-# Inspect every connected phone in parallel
+# Discover attached phones with hardware IDs, Android versions, IPs, battery, and aliases
+phontrol devices --details
+
+# Give each phone a memorable local alias (follows the phone across USB <-> Tailscale)
+phontrol alias set tiktok-1 <serial>
+phontrol alias list
+phontrol -s tiktok-1 screen
+
+# Inspect every connected phone in parallel (or target specific aliases/serials)
 phontrol fleet status
+phontrol fleet status --serials tiktok-1,qa-2
 
 # Replay a recorded macro across all phones simultaneously
 phontrol fleet macro ./smoke-test.json
@@ -249,28 +269,29 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.8.0` (Rust) |
+| Surface | Status in `v0.9.0` (Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `digest --peek`, `screen -i`, `call status`, `sms list`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating, CDP WebSocket, digest pagination, `scroll-to`, `find-text`, `assert` & security flows covered by 19 Rust test suites |
+| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `digest --peek`, `screen -i`, `call status`, `sms list`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating, CDP WebSocket, digest pagination, `scroll-to`, `find-text`, `assert`, `devices --details`, `alias` & security flows covered by 21 Rust test suites |
 | **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
 
 *Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
 
 ## Command Reference
 
-Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
+Global options (before subcommand): `-s/--serial <serial_or_alias>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
-<summary><b>All 53 Commands & Exit Codes</b></summary>
+<summary><b>All 54 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
 | `doctor [--strict]` | Zero-mutation check of runtime, ADB TCP/CLI, transport security, device auth, screen lock, IME, `u2` server, and OCR |
 | `setup [--apk PATH]` | Download (SHA-256 verified) & install optional MIT `u2.apk` for Unicode IME & fast JSON-RPC |
 | `skill <print\|install>` | Print or install the embedded agent `SKILL.md` |
-| `devices` / `status` | List attached ADB devices / inspect foreground app, size, rotation, lock state |
+| `devices [--details]` / `status` | List attached ADB devices (with optional hardware ID, OS, IPs, battery, aliases) / inspect foreground app, size, rotation, lock state |
+| `alias <set\|list\|remove>` | Map friendly local names to phones (`aliases.json`, `0600`) with hardware-serial verification across USB/Tailscale switches |
 | `digest [--since-last] [--cursor C] [--peek] [--reset] [--pkg P1,P2] [--redact] [--follow --interval 15 --out PATH]` | 1-call stateful rollup of app notifications, new SMS, call state, and health alerts (+ zero-token JSONL watcher) |
 | `mirror [--bind 127.0.0.1] [--port 8787] [--fps 4] [--grid] [--interactive] [--allow-remote]` | Live loopback MJPEG browser viewer with `[ref]` overlays, coordinates & agent tap ripples |
 | `screen [-i\|--interactive] [--diff] [--session S] [--ocr\|--ocr-auto] [--max-elements N\|--all] [--shot PATH]` | Compact UI tree (`[epoch.n]`) + interactive-only filter + optional OCR + delta diffs |
@@ -293,7 +314,7 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `msg <whatsapp\|telegram> <target> [text]` | Open prefilled WhatsApp (E.164) or Telegram (`tg://resolve`) chats pinned to the app |
 | `browser <open\|tabs\|text\|html\|eval\|cdp>` | Direct real mobile Chrome control & DOM/JS extraction over ADB CDP + loopback CDP bridge |
 | `tunnel <add --allow-wildcard\|list\|remove\|clear>` | Managed `adb reverse --no-rebind` tunnels from phone ports to host dev servers |
-| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (25 strictly validated tools) |
+| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (26 strictly validated tools) |
 | `read-list [--direction down\|up] [--max-screens 5] [--max-items 200]` | Scroll a list and collect overlap-deduplicated items in one call |
 | `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps (including `scroll_to` & `assert`) under one device lock |
 | `macro <start\|status\|stop\|run>` | Record CLI commands to JSON and replay them deterministically with zero LLM turns |

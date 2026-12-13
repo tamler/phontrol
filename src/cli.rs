@@ -16,15 +16,20 @@ use crate::comms::{
 };
 use crate::conditions::{battery_reset, battery_set, battery_status, net_set, net_status};
 use crate::dashcam::{DashcamConfig, run_dashcam};
+use crate::devices::{
+    alias_list, alias_remove, alias_set, list_devices_report_parallel, resolve_device_with_aliases,
+};
 use crate::diagnostics::{fetch_package_logs, fetch_vitals};
 use crate::digest::{
     DigestOptions, format_digest_text, parse_pkg_filters, run_digest, run_digest_follow,
     validate_digest_options,
 };
-use crate::doctor::run_doctor;
+use crate::doctor::run_doctor_with_state_dir;
 use crate::driver::{PhoneDriver, parse_field_assignment_at};
 use crate::errors::{EXIT_ERROR, EXIT_OK, PhontrolError, Result};
-use crate::fleet::{resolve_fleet_serials, run_fleet_exec, run_fleet_macro, run_fleet_status};
+use crate::fleet::{
+    resolve_fleet_serials_with_aliases, run_fleet_exec, run_fleet_macro, run_fleet_status,
+};
 use crate::intents::share_content;
 use crate::macro_rec::{macro_record_step, macro_run, macro_start, macro_status, macro_stop};
 use crate::mcp::run_mcp_stdio;
@@ -71,8 +76,17 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// List attached ADB devices.
-    Devices,
+    /// List attached ADB devices (use --details for stable hardware_serial, Android version, IPs, battery, and aliases).
+    Devices {
+        /// Query each online device in parallel for hardware_serial, device_key, Android version, IPs, battery, and lock state.
+        #[arg(long)]
+        details: bool,
+    },
+    /// Manage friendly local device aliases (usable anywhere `-s/--serial`, `PHONTROL_SERIAL`, or `fleet --serials` is accepted).
+    Alias {
+        #[command(subcommand)]
+        sub: AliasCmd,
+    },
     /// Inspect foreground app, display size, rotation, power, and lock state.
     Status,
     /// Zero-mutation check of ADB, device auth, screen lock, IME, u2 server, and OCR backend.
@@ -780,6 +794,22 @@ pub struct DashcamArgs {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum AliasCmd {
+    /// Save or update a local alias for a device serial (records hardware_serial when online so USB/Wi-Fi switches auto-resolve).
+    Set {
+        name: String,
+        serial: String,
+        /// Allow saving an alias even if the target serial is not currently attached/online.
+        #[arg(long)]
+        allow_offline: bool,
+    },
+    /// List saved local device aliases and their live online status.
+    List,
+    /// Remove a saved local device alias.
+    Remove { name: String },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum SkillCmd {
     /// Print bundled SKILL.md to stdout.
     Print,
@@ -1191,15 +1221,19 @@ fn emit_err(as_json: bool, command: &str, err: &PhontrolError) -> i32 {
         }
         println!("{}", serde_json::to_string(&payload).unwrap());
     } else {
-        eprintln!("error [{}]: {}", err.code, err.message);
+        eprintln!(
+            "error [{}]: {}",
+            sanitize_terminal_text(&err.code, false),
+            sanitize_terminal_text(&err.message, false)
+        );
     }
     err.exit_code
 }
 
 fn make_driver(cli: &Cli, timeout_sec: f64) -> Result<(RealAdb, ResolvedDevice, DeviceStateStore)> {
     let adb = RealAdb::new()?;
-    let dev = adb.resolve_device(cli.serial.as_deref(), timeout_sec)?;
     let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+    let dev = resolve_device_with_aliases(&adb, cli.serial.as_deref(), &state_dir, timeout_sec)?;
     let store = DeviceStateStore::new(state_dir, &dev.device_key)?;
     Ok((adb, dev, store))
 }
@@ -1215,7 +1249,12 @@ pub fn run_cli(cli: Cli) -> i32 {
 
 fn command_label(cmd: &Commands) -> &'static str {
     match cmd {
-        Commands::Devices => "devices",
+        Commands::Devices { .. } => "devices",
+        Commands::Alias { sub } => match sub {
+            AliasCmd::Set { .. } => "alias.set",
+            AliasCmd::List => "alias.list",
+            AliasCmd::Remove { .. } => "alias.remove",
+        },
         Commands::Status => "status",
         Commands::Doctor { .. } => "doctor",
         Commands::Setup { .. } => "setup",
@@ -1436,27 +1475,174 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     let lock_to = cli.lock_timeout;
 
     match &cli.command {
-        Commands::Devices => {
+        Commands::Devices { details } => {
             let adb = RealAdb::new()?;
-            let devs = adb.list_devices(10.0)?;
-            let lines: Vec<String> = devs
-                .iter()
-                .map(|d| {
-                    let m = if d.model.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" model={}", d.model)
-                    };
-                    format!("{}\t{}{m}", d.serial, d.state)
+            let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+            let res = list_devices_report_parallel(&adb, &state_dir, *details, 10.0)?;
+            let lines: Vec<String> = res["devices"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|d| {
+                            let ser =
+                                sanitize_terminal_text(d["serial"].as_str().unwrap_or(""), false);
+                            let st =
+                                sanitize_terminal_text(d["state"].as_str().unwrap_or(""), false);
+                            let alias_str = d["aliases"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(|s| sanitize_terminal_text(s, false))
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!(" alias={s}"))
+                                .unwrap_or_default();
+                            let model =
+                                sanitize_terminal_text(d["model"].as_str().unwrap_or(""), false);
+                            let model_str = if model.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" model={model}")
+                            };
+                            if *details && st == "device" {
+                                let hw = d["hardware_serial"]
+                                    .as_str()
+                                    .map(|s| format!(" hw={}", sanitize_terminal_text(s, false)))
+                                    .unwrap_or_default();
+                                let ver = d["android_version"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| {
+                                        format!(" android={}", sanitize_terminal_text(s, false))
+                                    })
+                                    .unwrap_or_default();
+                                let bat = d["battery_pct"]
+                                    .as_i64()
+                                    .map(|b| format!(" bat={b}%"))
+                                    .unwrap_or_default();
+                                let ts = d["tailscale_ip"]
+                                    .as_str()
+                                    .map(|ip| format!(" ts={ip}"))
+                                    .unwrap_or_default();
+                                let wifi = d["wifi_ip"]
+                                    .as_str()
+                                    .map(|ip| format!(" wifi={ip}"))
+                                    .unwrap_or_default();
+                                format!("{ser}\t{st}{alias_str}{model_str}{hw}{ver}{bat}{wifi}{ts}")
+                            } else {
+                                format!("{ser}\t{st}{alias_str}{model_str}")
+                            }
+                        })
+                        .collect()
                 })
-                .collect();
+                .unwrap_or_default();
             let text = if lines.is_empty() {
                 "(no devices attached)".to_string()
             } else {
                 lines.join("\n")
             };
-            emit_ok(as_json, "devices", json!({ "devices": devs }), &text, None);
+            emit_ok(as_json, "devices", res, &text, None);
             Ok(EXIT_OK)
+        }
+        Commands::Alias { sub } => {
+            let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+            match sub {
+                AliasCmd::Set {
+                    name,
+                    serial,
+                    allow_offline,
+                } => {
+                    let adb = RealAdb::new()?;
+                    let res = alias_set(&adb, &state_dir, name, serial, *allow_offline, lock_to)?;
+                    let safe_name = sanitize_terminal_text(name, false);
+                    let safe_serial = sanitize_terminal_text(serial, false);
+                    let hw_note = res["hardware_serial"]
+                        .as_str()
+                        .map(|h| format!(" (hw={})", sanitize_terminal_text(h, false)))
+                        .unwrap_or_default();
+                    let status_note = if res["online"].as_bool() == Some(true) {
+                        "online"
+                    } else {
+                        "offline"
+                    };
+                    let msg =
+                        format!("alias {safe_name} -> {safe_serial}{hw_note} [{status_note}]");
+                    emit_ok(as_json, "alias.set", res, &msg, Some(serial));
+                    Ok(EXIT_OK)
+                }
+                AliasCmd::List => {
+                    let adb = RealAdb::new()?;
+                    let res = alias_list(&adb, &state_dir)?;
+                    let lines: Vec<String> = res["aliases"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|a| {
+                                    let name = sanitize_terminal_text(
+                                        a["alias"].as_str().unwrap_or(""),
+                                        false,
+                                    );
+                                    let ser = sanitize_terminal_text(
+                                        a["serial"].as_str().unwrap_or(""),
+                                        false,
+                                    );
+                                    let st = match a["status"].as_str().unwrap_or("offline") {
+                                        "online" => {
+                                            let rser = sanitize_terminal_text(
+                                                a["resolved_serial"].as_str().unwrap_or(&ser),
+                                                false,
+                                            );
+                                            if rser != ser {
+                                                format!("online via {rser}")
+                                            } else {
+                                                "online".to_string()
+                                            }
+                                        }
+                                        "ambiguous" => {
+                                            let cands = a["candidates"]
+                                                .as_array()
+                                                .map(|cs| {
+                                                    cs.iter()
+                                                        .filter_map(Value::as_str)
+                                                        .map(|c| sanitize_terminal_text(c, false))
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                })
+                                                .unwrap_or_default();
+                                            format!("ambiguous: {cands}")
+                                        }
+                                        "unknown" => "unknown (adb unavailable)".to_string(),
+                                        _ => "offline".to_string(),
+                                    };
+                                    let hw = a["hardware_serial"]
+                                        .as_str()
+                                        .map(|h| {
+                                            format!(" hw={}", sanitize_terminal_text(h, false))
+                                        })
+                                        .unwrap_or_default();
+                                    format!("{name}\t{ser}{hw}\t[{st}]")
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let text = if lines.is_empty() {
+                        "(no aliases configured)".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    emit_ok(as_json, "alias.list", res, &text, None);
+                    Ok(EXIT_OK)
+                }
+                AliasCmd::Remove { name } => {
+                    let res = alias_remove(&state_dir, name, lock_to)?;
+                    let msg = format!("removed alias {}", sanitize_terminal_text(name, false));
+                    emit_ok(as_json, "alias.remove", res, &msg, None);
+                    Ok(EXIT_OK)
+                }
+            }
         }
         Commands::Status => {
             let (adb, dev, _) = make_driver(cli, 10.0)?;
@@ -1481,15 +1667,17 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Commands::Doctor { strict } => {
-            let report = run_doctor(cli.serial.as_deref());
+            let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+            let report = run_doctor_with_state_dir(cli.serial.as_deref(), &state_dir);
             let mut lines = Vec::new();
             if let Some(arr) = report["checks"].as_array() {
                 for c in arr {
-                    let st = c["status"].as_str().unwrap_or("?").to_uppercase();
+                    let st = sanitize_terminal_text(c["status"].as_str().unwrap_or("?"), false)
+                        .to_uppercase();
                     lines.push(format!(
                         "[{st}] {}: {}",
-                        c["name"].as_str().unwrap_or(""),
-                        c["detail"].as_str().unwrap_or("")
+                        sanitize_terminal_text(c["name"].as_str().unwrap_or(""), false),
+                        sanitize_terminal_text(c["detail"].as_str().unwrap_or(""), false)
                     ));
                 }
             }
@@ -3590,7 +3778,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             match sub {
                 FleetCmd::Status { serials } => {
                     let adb = RealAdb::new()?;
-                    let targets = resolve_fleet_serials(&adb, serials.as_deref())?;
+                    let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+                    let targets = resolve_fleet_serials_with_aliases(
+                        &adb,
+                        serials.as_deref(),
+                        Some(&state_dir),
+                    )?;
                     let res = run_fleet_status(&adb, &targets);
                     let lines: Vec<String> = res["devices"]
                         .as_array()
@@ -3648,8 +3841,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     continue_on_error,
                 } => {
                     let adb = RealAdb::new()?;
-                    let targets = resolve_fleet_serials(&adb, serials.as_deref())?;
                     let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+                    let targets = resolve_fleet_serials_with_aliases(
+                        &adb,
+                        serials.as_deref(),
+                        Some(&state_dir),
+                    )?;
                     let (res, code) = run_fleet_macro(
                         &adb,
                         &state_dir,
@@ -3682,7 +3879,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 }
                 FleetCmd::Exec { serials, args } => {
                     let adb = RealAdb::new()?;
-                    let targets = resolve_fleet_serials(&adb, serials.as_deref())?;
+                    let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+                    let targets = resolve_fleet_serials_with_aliases(
+                        &adb,
+                        serials.as_deref(),
+                        Some(&state_dir),
+                    )?;
                     let (res, code) =
                         run_fleet_exec(&targets, args, cli.state_dir.as_deref(), lock_to)?;
                     let msg = format!(
