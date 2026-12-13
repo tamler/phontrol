@@ -269,7 +269,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.9.0` (Rust) |
+| Surface | Status in `v0.9.1` (Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |

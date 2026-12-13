@@ -2,6 +2,11 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.9.1] - 2026-12-13
+
+### Fixed
+- **`phontrol setup` (`u2.apk` download URL 404):** Updated `U2_APK_URL` in `src/u2.rs` from the non-existent `raw.githubusercontent.com/.../3.10.2/uiautomator2/assets/u2.apk` path (upstream excludes `u2.apk` from git and publishes it on GitHub Releases) to the canonical upstream release asset `https://github.com/openatx/uiautomator2/releases/download/u2-0.5.3/u2.apk` (exact same pinned SHA-256 `1804058062b1ff29e122e843ca39573ff74cf465f7b29610e2cd59493c1aa5d9`), enforced `--proto =https --tlsv1.2` on `curl`, and cleaned up temp files on all error paths.
+
 ## [0.9.0] - 2026-12-13
 
 ### Added — Device Identity & Local Aliases

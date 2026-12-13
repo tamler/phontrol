@@ -3824,4 +3824,26 @@ fn test_v090_codex_security_and_edge_regressions() {
             "unsafe_alias_permissions"
         );
     }
+
+    // u2.apk release URL regression (upstream publishes u2.apk on GitHub Releases, not raw git tree)
+    assert_eq!(
+        phontrol::u2::U2_APK_URL,
+        format!(
+            "https://github.com/openatx/uiautomator2/releases/download/u2-{}/u2.apk",
+            phontrol::u2::U2_APK_VERSION
+        )
+    );
+    assert_eq!(phontrol::u2::U2_APK_SHA256.len(), 64);
+    let fake_apk = tmp.path().join("custom.apk");
+    std::fs::write(&fake_apk, b"PK\x03\x04").unwrap();
+    assert_eq!(
+        phontrol::u2::resolve_or_fetch_u2_apk(Some(&fake_apk)).unwrap(),
+        fake_apk
+    );
+    assert_eq!(
+        phontrol::u2::resolve_or_fetch_u2_apk(Some(&tmp.path().join("missing.apk")))
+            .unwrap_err()
+            .code,
+        "file_not_found"
+    );
 }

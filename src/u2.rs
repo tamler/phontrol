@@ -15,9 +15,9 @@ use crate::state::resolve_cache_dir;
 pub const U2_PORT: u16 = 9008;
 pub const U2_DEVICE_APK_PATH: &str = "/data/local/tmp/u2.apk";
 pub const U2_IME_ID: &str = "com.github.uiautomator2/.AdbKeyboard";
-pub const U2_APK_VERSION: &str = "3.10.2";
+pub const U2_APK_VERSION: &str = "0.5.3";
 pub const U2_APK_URL: &str =
-    "https://raw.githubusercontent.com/openatx/uiautomator2/3.10.2/uiautomator2/assets/u2.apk";
+    "https://github.com/openatx/uiautomator2/releases/download/u2-0.5.3/u2.apk";
 pub const U2_APK_SHA256: &str = "1804058062b1ff29e122e843ca39573ff74cf465f7b29610e2cd59493c1aa5d9";
 
 const MAX_U2_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -269,7 +269,15 @@ pub fn resolve_or_fetch_u2_apk(override_path: Option<&Path>) -> Result<PathBuf> 
 
     let tmp = cache_dir.join(format!(".u2-{U2_APK_VERSION}.{}.tmp", std::process::id()));
     let status = Command::new("curl")
-        .args(["-fsSL", "--max-time", "60", "-o"])
+        .args([
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "-fsSL",
+            "--max-time",
+            "60",
+            "-o",
+        ])
         .arg(&tmp)
         .arg(U2_APK_URL)
         .stdin(Stdio::null())
@@ -277,6 +285,7 @@ pub fn resolve_or_fetch_u2_apk(override_path: Option<&Path>) -> Result<PathBuf> 
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
             PhontrolError::new(
                 "setup_failed",
                 format!("Failed to run curl to fetch u2.apk: {e}"),
@@ -300,6 +309,7 @@ pub fn resolve_or_fetch_u2_apk(override_path: Option<&Path>) -> Result<PathBuf> 
         ));
     }
     fs::rename(&tmp, &cached).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
         PhontrolError::new("io_error", format!("Failed to store cached u2.apk: {e}"))
     })?;
     Ok(cached)
