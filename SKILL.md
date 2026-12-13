@@ -24,6 +24,8 @@ Use `phontrol` to operate dedicated Android phones from the shell. It has no int
    ```bash
    phontrol tap 1.4 --after                  # verified tap + inline post-action screen diff in 1 turn
    phontrol tap-text "Post" --ocr-fallback   # find & tap in one turn (use --index N if ambiguous)
+   phontrol find-text "Followers"            # zero-mutation targeted search returning [epoch.n] refs
+   phontrol scroll-to "Save" --tap --after   # scroll until found (early end_of_list stop) & tap
    phontrol fill --field "User=a" --field "Pass=b" --submit "Sign In" --after  # 1-turn atomic form fill
    phontrol hold 360,780 --ms 1500           # press-and-hold (games, menus, hold-to-record)
    phontrol find-image ./play_icon.png --tap # native Rust template match & tap for icon-only UIs
@@ -43,7 +45,8 @@ Use `phontrol` to operate dedicated Android phones from the shell. It has no int
    phontrol pixel 360,780 --expect #22c55e --tolerance 15      # probe or assert RGB/hex color
    phontrol diff-shot before.png after.png --out diff.png      # visual regression pixel diff + highlight PNG
    phontrol batch steps.json                                   # validated JSON step sequence under one lock
-   phontrol wait --text "Posted" --timeout 60
+   phontrol assert --unlocked --pkg com.app --text "Done" --gone "Loading"  # 1-call verification (exit 2 on fail)
+   phontrol wait --any-text "Posted" --any-text "Error" --not-pkg com.splash --timeout 60
    phontrol wait --stable-frame --crop 0,100,720,400 --timeout 20
    ```
 

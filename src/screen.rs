@@ -69,9 +69,54 @@ pub struct Element {
     #[serde(rename = "ref")]
     pub ref_id: String,
     pub dup_index: usize,
+    #[serde(skip)]
+    pub full_text: String,
+    #[serde(skip)]
+    pub full_hint: String,
 }
 
 impl Element {
+    /// Returns full, un-truncated (password-redacted) visible text & hint strings for matching.
+    pub fn searchable_texts(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let t = if !self.full_text.is_empty() {
+            self.full_text.as_str()
+        } else {
+            self.label.as_str()
+        };
+        if !t.is_empty() {
+            out.push(t);
+        }
+        let h = if !self.full_hint.is_empty() {
+            self.full_hint.as_str()
+        } else {
+            self.hint.as_str()
+        };
+        if !h.is_empty() && !out.contains(&h) {
+            out.push(h);
+        }
+        out
+    }
+
+    pub fn matches_query(&self, needle_low: &str, exact: bool) -> bool {
+        self.searchable_texts().into_iter().any(|s| {
+            let l = s.trim().to_lowercase();
+            if exact {
+                l == needle_low
+            } else {
+                l.contains(needle_low)
+            }
+        })
+    }
+
+    pub fn display_match_label(&self) -> &str {
+        if !self.label.is_empty() {
+            &self.label
+        } else {
+            &self.hint
+        }
+    }
+
     pub fn identity_key(&self, app_pkg: &str, rotation: i32) -> String {
         format!(
             "{}\0{}\0{}\0{}\0{}\0{}\0{}",
@@ -323,12 +368,26 @@ pub fn parse_hierarchy_xml(xml_text: &str) -> (i32, String, Vec<Element>, Vec<Re
                 password_rects.push(bounds);
             }
 
-            let label = if password {
+            let full_text = if password {
                 if !raw_text.is_empty() {
                     "••••".to_string()
                 } else {
                     String::new()
                 }
+            } else if !raw_text.is_empty() {
+                raw_text.trim().to_string()
+            } else if !raw_desc.is_empty() {
+                raw_desc.trim().to_string()
+            } else {
+                String::new()
+            };
+            let full_hint = if password {
+                String::new()
+            } else {
+                raw_hint.trim().to_string()
+            };
+            let label = if password {
+                full_text.clone()
             } else if !raw_text.is_empty() {
                 format_label(raw_text, MAX_LABEL_LEN)
             } else if !raw_desc.is_empty() {
@@ -392,6 +451,8 @@ pub fn parse_hierarchy_xml(xml_text: &str) -> (i32, String, Vec<Element>, Vec<Re
                     password,
                     ref_id: String::new(),
                     dup_index: 0,
+                    full_text,
+                    full_hint,
                 });
             }
 
@@ -437,6 +498,11 @@ pub fn ocr_boxes_to_elements(boxes: &[OcrBox], password_rects: &[Rect]) -> Vec<E
             h: b.h,
         };
         let redacted = password_rects.iter().any(|pr| pr.intersects(&r));
+        let full_text = if redacted {
+            "••••".to_string()
+        } else {
+            b.text.trim().to_string()
+        };
         let label = if redacted {
             "••••".to_string()
         } else {
@@ -461,6 +527,8 @@ pub fn ocr_boxes_to_elements(boxes: &[OcrBox], password_rects: &[Rect]) -> Vec<E
             password: redacted,
             ref_id: String::new(),
             dup_index: 0,
+            full_text,
+            full_hint: String::new(),
         });
     }
     out

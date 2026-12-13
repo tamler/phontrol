@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::adb::{AdbClient, RealAdb};
+use crate::adb::{AdbClient, RealAdb, validate_package_name};
 use crate::browser::{DEFAULT_CHROME_SOCKET, browser_eval, browser_extract, browser_open};
 use crate::comms::{contacts_list, sms_list};
 use crate::digest::{DigestOptions, parse_pkg_filters, run_digest, validate_digest_options};
@@ -157,17 +157,25 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "phontrol_wait",
-            "description": "Wait until text/package/frame stability/change predicate is satisfied.",
+            "description": "Wait until text/any_text/gone/package/not_pkg/frame stability/change predicates are satisfied.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "text": { "type": "string" },
+                    "any_text": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "maxItems": 20
+                    },
                     "gone": { "type": "string" },
                     "pkg": { "type": "string" },
+                    "not_pkg": { "type": "string" },
                     "settle": { "type": "boolean" },
+                    "stable_frame": { "type": "boolean" },
                     "change": { "type": "boolean" },
                     "ocr": { "type": "boolean" },
+                    "samples": { "type": "integer", "default": 3, "minimum": 1, "maximum": 20 },
                     "timeout": { "type": "number", "default": 15.0, "minimum": 0.1, "maximum": 300.0 }
                 }
             }
@@ -328,6 +336,66 @@ pub fn mcp_tools_schema() -> Value {
                     "clear": { "type": "boolean", "default": false }
                 }
             }
+        },
+        {
+            "name": "phontrol_find_text",
+            "description": "Search current screen for text without tapping; returns live [epoch.n] refs and coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "query": { "type": "string", "minLength": 1 },
+                    "exact": { "type": "boolean", "default": false },
+                    "ocr": { "type": "boolean", "default": false },
+                    "ocr_fallback": { "type": "boolean", "default": false },
+                    "max_matches": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 }
+                }
+            }
+        },
+        {
+            "name": "phontrol_scroll_to",
+            "description": "Scroll step-by-step until matching text appears (stopping early at end-of-list) and optionally tap it.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "query": { "type": "string", "minLength": 1 },
+                    "direction": { "type": "string", "enum": ["down", "up", "left", "right"], "default": "down" },
+                    "max_scrolls": { "type": "integer", "default": 6, "minimum": 0, "maximum": 30 },
+                    "distance": { "type": "number", "default": 0.6, "minimum": 0.1, "maximum": 0.9 },
+                    "exact": { "type": "boolean", "default": false },
+                    "ocr": { "type": "boolean", "default": false },
+                    "tap": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "phontrol_assert",
+            "description": "1-call deterministic state assertion across text, gone, pkg, not_pkg, and unlocked predicates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "text": {
+                        "oneOf": [
+                            { "type": "string", "minLength": 1 },
+                            { "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 20 }
+                        ]
+                    },
+                    "gone": {
+                        "oneOf": [
+                            { "type": "string", "minLength": 1 },
+                            { "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 20 }
+                        ]
+                    },
+                    "pkg": { "type": "string" },
+                    "not_pkg": { "type": "string" },
+                    "unlocked": { "type": "boolean", "default": false },
+                    "ocr": { "type": "boolean", "default": false }
+                }
+            }
         }
     ])
 }
@@ -355,6 +423,9 @@ const KNOWN_TOOLS: &[&str] = &[
     "phontrol_browser_eval",
     "phontrol_digest",
     "phontrol_fill",
+    "phontrol_find_text",
+    "phontrol_scroll_to",
+    "phontrol_assert",
 ];
 
 enum McpCallOutcome {
@@ -569,15 +640,73 @@ fn dispatch_mcp_tool(
         })(),
         "phontrol_wait" => (|| -> std::result::Result<_, String> {
             let text = opt_str(obj, "text")?.map(ToString::to_string);
+            let any_text = match obj.get("any_text") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    if arr.len() > 20 {
+                        return Err("Parameter `any_text` supports at most 20 items.".into());
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err("Parameter `any_text` entries must be strings.".into());
+                        };
+                        if s.trim().is_empty() {
+                            return Err("Parameter `any_text` entries cannot be blank.".into());
+                        }
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+                Some(_) => return Err("Parameter `any_text` must be an array of strings.".into()),
+            };
             let gone = opt_str(obj, "gone")?.map(ToString::to_string);
             let pkg = opt_str(obj, "pkg")?.map(ToString::to_string);
+            let not_pkg = opt_str(obj, "not_pkg")?.map(ToString::to_string);
+            if let Some(ref p) = pkg {
+                validate_package_name(p).map_err(|e| e.message)?;
+            }
+            if let Some(ref np) = not_pkg {
+                validate_package_name(np).map_err(|e| e.message)?;
+            }
+            if let (Some(p), Some(np)) = (&pkg, &not_pkg)
+                && p == np
+            {
+                return Err("`pkg` and `not_pkg` cannot be identical.".into());
+            }
             let settle = opt_bool(obj, "settle", false)?;
+            let stable_frame = opt_bool(obj, "stable_frame", false)?;
             let change = opt_bool(obj, "change", false)?;
+            if change && stable_frame {
+                return Err("`change` and `stable_frame` cannot be combined.".into());
+            }
             let ocr = opt_bool(obj, "ocr", false)?;
+            let samples = opt_usize_range(obj, "samples", 1, 20)?.unwrap_or(3);
             let timeout = opt_f64_range(obj, "timeout", 15.0, 0.1, 300.0)?;
-            Ok(
-                json!({ "text": text, "gone": gone, "pkg": pkg, "settle": settle, "change": change, "ocr": ocr, "timeout": timeout }),
-            )
+            if text.is_none()
+                && any_text.is_empty()
+                && gone.is_none()
+                && pkg.is_none()
+                && not_pkg.is_none()
+                && !settle
+                && !stable_frame
+                && !change
+            {
+                return Err("phontrol_wait requires at least one predicate.".into());
+            }
+            Ok(json!({
+                "text": text,
+                "any_text": any_text,
+                "gone": gone,
+                "pkg": pkg,
+                "not_pkg": not_pkg,
+                "settle": settle,
+                "stable_frame": stable_frame,
+                "change": change,
+                "ocr": ocr,
+                "samples": samples,
+                "timeout": timeout,
+            }))
         })(),
         "phontrol_find_image" => (|| -> std::result::Result<_, String> {
             let tp = req_str(obj, "template_path")?.to_string();
@@ -709,6 +838,110 @@ fn dispatch_mcp_tool(
                 Ok(json!({ "fields": pairs, "submit": submit, "clear": clear }))
             })()
         }
+        "phontrol_find_text" => (|| -> std::result::Result<_, String> {
+            let query = req_str(obj, "query")?.to_string();
+            if query.trim().is_empty() {
+                return Err("Parameter `query` cannot be blank.".into());
+            }
+            let exact = opt_bool(obj, "exact", false)?;
+            let ocr = opt_bool(obj, "ocr", false)?;
+            let ocr_fb = opt_bool(obj, "ocr_fallback", false)?;
+            let max_matches = opt_usize_range(obj, "max_matches", 1, 200)?.unwrap_or(50);
+            Ok(json!({
+                "query": query,
+                "exact": exact,
+                "ocr": ocr,
+                "ocr_fallback": ocr_fb,
+                "max_matches": max_matches,
+            }))
+        })(),
+        "phontrol_scroll_to" => (|| -> std::result::Result<_, String> {
+            let query = req_str(obj, "query")?.to_string();
+            if query.trim().is_empty() {
+                return Err("Parameter `query` cannot be blank.".into());
+            }
+            let dir = opt_str(obj, "direction")?.unwrap_or("down").to_string();
+            if !matches!(dir.as_str(), "down" | "up" | "left" | "right") {
+                return Err(format!(
+                    "Invalid direction {dir:?}; expected down, up, left, or right."
+                ));
+            }
+            let max_scrolls = opt_usize_range(obj, "max_scrolls", 0, 30)?.unwrap_or(6);
+            let distance = opt_f64_range(obj, "distance", 0.6, 0.1, 0.9)?;
+            let exact = opt_bool(obj, "exact", false)?;
+            let ocr = opt_bool(obj, "ocr", false)?;
+            let tap = opt_bool(obj, "tap", false)?;
+            Ok(json!({
+                "query": query,
+                "direction": dir,
+                "max_scrolls": max_scrolls,
+                "distance": distance,
+                "exact": exact,
+                "ocr": ocr,
+                "tap": tap,
+            }))
+        })(),
+        "phontrol_assert" => (|| -> std::result::Result<_, String> {
+            let parse_str_arr = |key: &str| -> std::result::Result<Vec<String>, String> {
+                match obj.get(key) {
+                    None | Some(Value::Null) => Ok(Vec::new()),
+                    Some(Value::String(s)) => {
+                        if s.trim().is_empty() {
+                            return Err(format!("Parameter `{key}` cannot be blank."));
+                        }
+                        Ok(vec![s.clone()])
+                    }
+                    Some(Value::Array(arr)) => {
+                        if arr.len() > 20 {
+                            return Err(format!("Parameter `{key}` supports at most 20 items."));
+                        }
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(s) = item.as_str() else {
+                                return Err(format!("Parameter `{key}` entries must be strings."));
+                            };
+                            if s.trim().is_empty() {
+                                return Err(format!("Parameter `{key}` entries cannot be blank."));
+                            }
+                            out.push(s.to_string());
+                        }
+                        Ok(out)
+                    }
+                    Some(_) => Err(format!(
+                        "Parameter `{key}` must be a string or an array of strings."
+                    )),
+                }
+            };
+            let text = parse_str_arr("text")?;
+            let gone = parse_str_arr("gone")?;
+            let pkg = opt_str(obj, "pkg")?.map(ToString::to_string);
+            let not_pkg = opt_str(obj, "not_pkg")?.map(ToString::to_string);
+            if let Some(ref p) = pkg {
+                validate_package_name(p).map_err(|e| e.message)?;
+            }
+            if let Some(ref np) = not_pkg {
+                validate_package_name(np).map_err(|e| e.message)?;
+            }
+            if let (Some(p), Some(np)) = (&pkg, &not_pkg)
+                && p == np
+            {
+                return Err("`pkg` and `not_pkg` cannot be identical.".into());
+            }
+            let unlocked = opt_bool(obj, "unlocked", false)?;
+            let ocr = opt_bool(obj, "ocr", false)?;
+            if text.is_empty() && gone.is_empty() && pkg.is_none() && not_pkg.is_none() && !unlocked
+            {
+                return Err("phontrol_assert requires at least one predicate.".into());
+            }
+            Ok(json!({
+                "text": text,
+                "gone": gone,
+                "pkg": pkg,
+                "not_pkg": not_pkg,
+                "unlocked": unlocked,
+                "ocr": ocr,
+            }))
+        })(),
         _ => unreachable!(),
     };
 
@@ -738,6 +971,7 @@ fn dispatch_mcp_tool(
         "phontrol_pixel"
             | "phontrol_otp"
             | "phontrol_wait"
+            | "phontrol_assert"
             | "phontrol_sms_list"
             | "phontrol_contacts"
             | "phontrol_browser_text"
@@ -842,21 +1076,34 @@ fn dispatch_mcp_tool(
                 30.0,
             )
         }
-        "phontrol_wait" => drv.wait_for(
-            v["text"].as_str(),
-            v["gone"].as_str(),
-            v["pkg"].as_str(),
-            v["settle"].as_bool().unwrap_or(false),
-            false,
-            v["change"].as_bool().unwrap_or(false),
-            None,
-            v["ocr"].as_bool().unwrap_or(false),
-            false,
-            3,
-            1.5,
-            0.3,
-            v["timeout"].as_f64().unwrap(),
-        ),
+        "phontrol_wait" => {
+            let any_text: Vec<String> = v["any_text"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            drv.wait_for_extended(
+                v["text"].as_str(),
+                &any_text,
+                v["gone"].as_str(),
+                v["pkg"].as_str(),
+                v["not_pkg"].as_str(),
+                v["settle"].as_bool().unwrap_or(false),
+                v["stable_frame"].as_bool().unwrap_or(false),
+                v["change"].as_bool().unwrap_or(false),
+                None,
+                v["ocr"].as_bool().unwrap_or(false),
+                false,
+                v["samples"].as_u64().unwrap_or(3) as usize,
+                1.5,
+                0.3,
+                v["timeout"].as_f64().unwrap(),
+            )
+        }
         "phontrol_find_image" => {
             parse_scales(v["scales"].as_str().unwrap_or("1.0")).and_then(|sc| {
                 drv.find_image(
@@ -968,14 +1215,69 @@ fn dispatch_mcp_tool(
                 )
             }
         }
+        "phontrol_find_text" => {
+            let mode = if v["ocr"].as_bool() == Some(true) {
+                "on"
+            } else if v["ocr_fallback"].as_bool() == Some(true) {
+                "fallback"
+            } else {
+                "off"
+            };
+            drv.find_text_limited(
+                v["query"].as_str().unwrap(),
+                v["exact"].as_bool().unwrap_or(false),
+                mode,
+                v["max_matches"].as_u64().unwrap_or(50) as usize,
+            )
+        }
+        "phontrol_scroll_to" => drv.scroll_to(
+            v["query"].as_str().unwrap(),
+            v["direction"].as_str().unwrap(),
+            v["max_scrolls"].as_u64().unwrap() as usize,
+            v["distance"].as_f64().unwrap(),
+            v["exact"].as_bool().unwrap_or(false),
+            v["ocr"].as_bool().unwrap_or(false),
+            v["tap"].as_bool().unwrap_or(false),
+        ),
+        "phontrol_assert" => {
+            let to_vec = |k: &str| -> Vec<String> {
+                v[k].as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            drv.assert_state(
+                &to_vec("text"),
+                &to_vec("gone"),
+                v["pkg"].as_str(),
+                v["not_pkg"].as_str(),
+                v["unlocked"].as_bool().unwrap_or(false),
+                v["ocr"].as_bool().unwrap_or(false),
+            )
+        }
         _ => unreachable!(),
     };
 
     match exec_res {
-        Ok(data) => {
+        Ok(mut data) => {
             if name == "phontrol_pixel"
                 && data.get("matched").and_then(Value::as_bool) == Some(false)
             {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("code".into(), json!("color_mismatch"));
+                }
+                return McpCallOutcome::ToolError(data);
+            }
+            if name == "phontrol_assert"
+                && data.get("passed").and_then(Value::as_bool) == Some(false)
+            {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("code".into(), json!("assertion_failed"));
+                }
                 return McpCallOutcome::ToolError(data);
             }
             McpCallOutcome::Ok(data)
@@ -1155,12 +1457,16 @@ impl McpSession {
                         })
                     }
                     McpCallOutcome::ExecError(err) => {
-                        let text = serde_json::to_string(&json!({
+                        let mut payload = json!({
                             "ok": false,
                             "code": err.code,
                             "message": err.message,
-                        }))
-                        .unwrap_or_else(|_| err.message.clone());
+                        });
+                        if let Some(ref d) = err.data {
+                            payload["data"] = d.clone();
+                        }
+                        let text =
+                            serde_json::to_string(&payload).unwrap_or_else(|_| err.message.clone());
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,

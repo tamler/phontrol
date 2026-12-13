@@ -98,6 +98,20 @@ phontrol skill install --target both
 
 </details>
 
+## What's New in `v0.8.0` — Universal Navigation, Search & Assert Primitives
+
+1. **1-Turn Scroll-Until-Found (`phontrol scroll-to <query>`):**
+   - Scrolls step-by-step (`--direction down|up|left|right`, `--max-scrolls 6`, `--exact`, `--ocr`) until a target appears, stopping early at `end_of_list` or `app_changed` without wasting swipes.
+   - Optional `--tap [--after]` live-re-verifies the target's enabled state and identity right before tapping (blocking disabled controls and OCR boxes overlapping disabled controls), never mutating `refs.json` on misses or rejected taps.
+2. **Deterministic Multi-Predicate Verification (`phontrol assert`):**
+   - `phontrol assert [--text S]... [--gone S]... [--pkg P] [--not-pkg P] [--unlocked] [--ocr]` checks all predicates in 1 call, matching full un-truncated password-redacted text + visible hints, requiring affirmative keyguard evidence for `--unlocked` and non-empty text evidence for `--gone`.
+   - Exits `0` on pass, `2` (`assertion_failed`) on failure, and works inside `batch` / `macro` playbooks (recording only passing assertions).
+3. **Targeted Screen Search (`phontrol find-text <query>`):**
+   - Zero-mutation query (`--exact`, `--ocr`, `--ocr-fallback`, `--max-matches 50`) returning matching `[epoch.n]` refs, roles, and coordinates without dumping the full UI tree (leaves `refs.json` untouched on misses).
+4. **Smarter Waits (`phontrol wait --any-text` & `--not-pkg`):**
+   - Repeatable `--any-text "Posted" --any-text "Error"` exits immediately on whichever outcome appears first (returning `matched_text`), while `--not-pkg <pkg>` waits for splash screens, OAuth redirects, or app handoffs to finish — with post-capture window consistency verification so transitions never mix package A with text from B.
+5. **Batch & MCP Parity:** Added `scroll_to` and `assert` (plus `any_text` / `not_pkg` on `wait`) to `batch` / `macro`, and expanded opt-in `phontrol mcp` to 25 tools (`phontrol_scroll_to`, `phontrol_find_text`, `phontrol_assert`) with structured failure `data` and `code` preserved across entry points.
+
 ## What's New in `v0.7.0` — Agent Context & Turn-Saver Release
 
 1. **1-Call Stateful Alert & Info Rollup (`phontrol digest`):**
@@ -134,7 +148,7 @@ phontrol skill install --target both
 3. **Rolling Game Dashcam (`phontrol dashcam`):** Keeps the last `N` seconds of frames in a bounded in-memory ring buffer (`--buffer-secs 30`), catches Java + native (`DEBUG`/`Fatal signal`) crashes (`--stop-on-crash --pkg com.studio.game`), tracks active vs. frozen frame pacing on Unity/Godot/Vulkan games where `gfxinfo` reports 0 frames, and auto-encodes `dashcam.mp4` at true capture framerate when `ffmpeg` is present.
 4. **Native ADB TCP Wire Protocol + Tailscale Security:** Talks directly to `ADB_SERVER_SOCKET` / `127.0.0.1:5037` using raw `TcpStream` (`host:devices-l`, `shell,v2` with strict exit-packet framing & stdin close, `exec:`) — zero `adb` subprocess overhead per command, never replaying mutating commands after dispatch. `phontrol wifi enable --tailscale` selects strictly from `tailscale0` (`100.64.0.0/10`) and reports `adbd` listener exposure honestly; `phontrol doctor` audits endpoint transport security.
 5. **Parallel Phone Fleets (`phontrol fleet`):** Fan out `fleet status`, `fleet macro ./qa.json`, or `fleet exec -- shot out/{serial}.png` across multiple attached phones in parallel with hardware-identity deduplication and shared-output clobber protection.
-6. **Opt-in Stdio MCP Server (`phontrol mcp`):** Zero-token CLI remains the default, while MCP-only clients (Claude Desktop, Cursor, etc.) can point directly at `phontrol mcp` for 22 strictly validated JSON-RPC 2.0 tools (including `phontrol_digest`, `phontrol_fill`, UI control, SMS/contacts read, and mobile Chrome CDP extraction/eval) in the same binary.
+6. **Opt-in Stdio MCP Server (`phontrol mcp`):** Zero-token CLI remains the default, while MCP-only clients (Claude Desktop, Cursor, etc.) can point directly at `phontrol mcp` for 25 strictly validated JSON-RPC 2.0 tools (including `phontrol_digest`, `phontrol_fill`, `phontrol_scroll_to`, `phontrol_find_text`, `phontrol_assert`, UI control, SMS/contacts read, and mobile Chrome CDP extraction/eval) in the same binary.
 
 ## Common Workflows
 
@@ -235,11 +249,11 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.7.0` (Rust) |
+| Surface | Status in `v0.8.0` (Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `digest --peek`, `screen -i`, `call status`, `sms list`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating, CDP WebSocket, digest pagination & security flows covered by 18 Rust test suites |
+| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `digest --peek`, `screen -i`, `call status`, `sms list`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating, CDP WebSocket, digest pagination, `scroll-to`, `find-text`, `assert` & security flows covered by 19 Rust test suites |
 | **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
 
 *Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
@@ -249,7 +263,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
-<summary><b>All 50 Commands & Exit Codes</b></summary>
+<summary><b>All 53 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
@@ -263,6 +277,9 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `tap <ref\|x,y> [--long MS] [--double] [--verify/--no-verify] [--strict-bounds] [--after]` | Tap or long-press verified ref or coordinates (+ optional inline post-action diff) |
 | `hold <ref\|x,y> [--ms 1000] [--verify/--no-verify] [--after]` | Dedicated press-and-hold gesture (+ optional inline post-action diff) |
 | `tap-text <query> [--exact] [--ocr\|--ocr-fallback] [--index N] [--long MS] [--double] [--after]` | Find & tap text in one turn (+ optional inline post-action diff) |
+| `find-text <query> [--exact] [--ocr\|--ocr-fallback] [--max-matches 50]` | Zero-mutation targeted screen search returning live `[epoch.n]` refs & coordinates |
+| `scroll-to <query> [--direction down\|up\|left\|right] [--max-scrolls 6] [--exact] [--ocr] [--tap] [--after]` | Scroll step-by-step until matching text appears (early `end_of_list` stop) & optionally tap |
+| `assert [--text S]... [--gone S]... [--pkg P] [--not-pkg P] [--unlocked] [--ocr]` | 1-call deterministic state verification (exit `0` pass, exit `2` `assertion_failed`) |
 | `fill --field "Label=Value" ... [--submit BTN] [--clear] [--allow-ascii-fallback] [--after]` | Preflight-verified multi-field form fill & optional submit in 1 turn |
 | `find-image <template.png> [--threshold 0.85] [--crop X,Y,W,H] [--scales 1.0] [--tap]` | Native Rust coarse-to-fine NCC icon/sprite matcher |
 | `pixel <x,y> [--radius 0] [--expect #RRGGBB] [--tolerance 20]` | Sample pixel RGB/hex and optionally assert expected color (non-zero on mismatch) |
@@ -276,9 +293,9 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `msg <whatsapp\|telegram> <target> [text]` | Open prefilled WhatsApp (E.164) or Telegram (`tg://resolve`) chats pinned to the app |
 | `browser <open\|tabs\|text\|html\|eval\|cdp>` | Direct real mobile Chrome control & DOM/JS extraction over ADB CDP + loopback CDP bridge |
 | `tunnel <add --allow-wildcard\|list\|remove\|clear>` | Managed `adb reverse --no-rebind` tunnels from phone ports to host dev servers |
-| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (22 strictly validated tools) |
+| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (25 strictly validated tools) |
 | `read-list [--direction down\|up] [--max-screens 5] [--max-items 200]` | Scroll a list and collect overlap-deduplicated items in one call |
-| `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps under one device lock |
+| `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps (including `scroll_to` & `assert`) under one device lock |
 | `macro <start\|status\|stop\|run>` | Record CLI commands to JSON and replay them deterministically with zero LLM turns |
 | `swipe [--after]` / `drag` / `scroll [--after]` | Touch gestures and directional scrolling (+ optional inline post-action diff) |
 | `type <text> [--ref R] [--clear] [--enter] [--allow-ascii-fallback] [--after]` | Clipboard-free Unicode/emoji typing via `AdbKeyboard` (+ optional inline post-action diff) |
@@ -287,7 +304,7 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `share [file] [--to PKG] [--text S] [--mime M]` | Push via MediaStore and share media/text straight into an app (`ACTION_SEND`) |
 | `popup dismiss [--policy allow\|deny\|dismiss] [--max 3] [--dry-run]` | Safely dismiss Android permission controllers and modal nag dialogs |
 | `otp [--from S] [--pkg P] [--since-now] [--timeout 30]` | Extract 4–10 digit verification codes from active or incoming notifications |
-| `wait [--text S] [--gone S] [--pkg P] [--settle] [--stable-frame\|--change] [--crop X,Y,W,H] [--ocr]` | Wait with monotonic deadline (exit `3` on timeout) |
+| `wait [--text S] [--any-text S]... [--gone S] [--pkg P] [--not-pkg P] [--settle] [--stable-frame\|--change] [--crop X,Y,W,H] [--ocr]` | Wait with monotonic deadline & window consistency (exit `3` on timeout) |
 | `shot <out> [--annotate] [--ocr] [--grid] [--grid-step 200] [--crop X,Y,W,H] [--raw]` | Capture screenshot with optional Set-of-Mark `[ref]` boxes, coordinate grid, and crop |
 | `ocr <image_path>` | Run local OCR (Apple Vision or Tesseract fallback) on a local image |
 | `push <local> [remote] [--gallery] [--overwrite]` / `pull` | Push/pull files; `--gallery` verifies MediaStore indexing and returns `content://` URI |
@@ -304,7 +321,7 @@ Global options (before subcommand): `-s/--serial <id>`, `--json`, `--state-dir <
 | `wake` / `stayon <usb\|ac\|wireless\|true\|off>` / `wifi <enable [--tailscale]\|disable>` | Power and TCP/IP / Tailscale ADB management |
 | `ime restore` / `state reset` / `shell <cmd...>` | Recovery helpers and explicit raw `adb shell` escape hatch |
 
-**Exit codes:** `0` success · `1` runtime/device/lock error · `2` invalid arguments / `stale_ref` / `not_found` / `ambiguous_match` / `file_exists` · `3` `wait`/`watch` timeout · `4` device unavailable or ambiguous.
+**Exit codes:** `0` success · `1` runtime/device/lock error · `2` invalid arguments / `stale_ref` / `not_found` / `ambiguous_match` / `assertion_failed` / `file_exists` · `3` `wait`/`watch` timeout · `4` device unavailable or ambiguous.
 
 **JSON envelope (`--json`):**
 - Success: `{"ok": true, "command": "...", "device": "<serial-or-null>", "data": {...}}`

@@ -1794,6 +1794,8 @@ impl<'a> PhoneDriver<'a> {
                             password: false,
                             ref_id: item["ref"].as_str().unwrap_or("").to_string(),
                             dup_index: 0,
+                            full_text: item["label"].as_str().unwrap_or("").to_string(),
+                            full_hint: String::new(),
                         });
                     }
                 }
@@ -1886,12 +1888,71 @@ impl<'a> PhoneDriver<'a> {
         interval: f64,
         timeout: f64,
     ) -> Result<Value> {
-        if text.is_none() && gone.is_none() && pkg.is_none() && !settle && !stable_frame && !change
+        self.wait_for_extended(
+            text,
+            &[],
+            gone,
+            pkg,
+            None,
+            settle,
+            stable_frame,
+            change,
+            crop,
+            use_ocr,
+            allow_blank,
+            samples,
+            threshold,
+            interval,
+            timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_for_extended(
+        &self,
+        text: Option<&str>,
+        any_text: &[String],
+        gone: Option<&str>,
+        pkg: Option<&str>,
+        not_pkg: Option<&str>,
+        settle: bool,
+        stable_frame: bool,
+        change: bool,
+        crop: Option<&str>,
+        use_ocr: bool,
+        allow_blank: bool,
+        samples: usize,
+        threshold: f64,
+        interval: f64,
+        timeout: f64,
+    ) -> Result<Value> {
+        if text.is_none()
+            && any_text.is_empty()
+            && gone.is_none()
+            && pkg.is_none()
+            && not_pkg.is_none()
+            && !settle
+            && !stable_frame
+            && !change
         {
             return Err(PhontrolError::validation(
                 "missing_predicate",
-                "Specify at least one wait predicate: --text, --gone, --pkg, --settle, --stable-frame, or --change.",
+                "Specify at least one wait predicate: --text, --any-text, --gone, --pkg, --not-pkg, --settle, --stable-frame, or --change.",
             ));
+        }
+        if any_text.len() > 20 {
+            return Err(PhontrolError::validation(
+                "too_many_predicates",
+                "Maximum 20 `--any-text` patterns per wait.",
+            ));
+        }
+        for pat in any_text {
+            if pat.trim().is_empty() {
+                return Err(PhontrolError::validation(
+                    "invalid_any_text",
+                    "`--any-text` entries cannot be empty.",
+                ));
+            }
         }
         if change && stable_frame {
             return Err(PhontrolError::validation(
@@ -1901,6 +1962,17 @@ impl<'a> PhoneDriver<'a> {
         }
         if let Some(p) = pkg {
             validate_package_name(p)?;
+        }
+        if let Some(np) = not_pkg {
+            validate_package_name(np)?;
+        }
+        if let (Some(p), Some(np)) = (pkg, not_pkg)
+            && p == np
+        {
+            return Err(PhontrolError::validation(
+                "conflicting_predicates",
+                "--pkg and --not-pkg cannot specify the same package.",
+            ));
         }
         if samples < 1 {
             return Err(PhontrolError::validation(
@@ -1981,8 +2053,14 @@ impl<'a> PhoneDriver<'a> {
                 {
                     predicates_ok = false;
                 }
+                if let Some(np) = not_pkg
+                    && (meta.app_pkg.is_empty() || meta.app_pkg == np)
+                {
+                    predicates_ok = false;
+                }
 
-                let need_tree = text.is_some() || gone.is_some() || settle;
+                let need_text = text.is_some() || !any_text.is_empty() || gone.is_some();
+                let need_tree = need_text || settle;
                 let mut curr_tree_sig: Option<Vec<String>> = None;
                 let mut searchable: Vec<String> = Vec::new();
                 let mut got_any_source = false;
@@ -1999,8 +2077,8 @@ impl<'a> PhoneDriver<'a> {
                     if !elems.is_empty() {
                         got_any_source = true;
                         for e in &elems {
-                            if !e.label.is_empty() {
-                                searchable.push(e.label.clone());
+                            for t in e.searchable_texts() {
+                                searchable.push(t.to_string());
                             }
                         }
                         curr_tree_sig = Some(elems.iter().map(Element::render_line).collect());
@@ -2011,15 +2089,21 @@ impl<'a> PhoneDriver<'a> {
                         last_state["last_error"] = json!("empty_ui_tree");
                     }
 
-                    if use_ocr && (text.is_some() || gone.is_some()) {
+                    if use_ocr && need_text {
+                        let cap_rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_secs_f64();
+                        if cap_rem <= 0.0 {
+                            return Ok(None);
+                        }
+                        let (_, png_bytes) =
+                            capture_pil_image(self.adb, &self.device.serial, cap_rem.min(8.0))?;
                         let ocr_rem = deadline
                             .saturating_duration_since(Instant::now())
                             .as_secs_f64();
                         if ocr_rem <= 0.0 {
                             return Ok(None);
                         }
-                        let (_, png_bytes) =
-                            capture_pil_image(self.adb, &self.device.serial, ocr_rem.min(8.0))?;
                         let tmp =
                             tempfile::Builder::new()
                                 .suffix(".png")
@@ -2031,15 +2115,15 @@ impl<'a> PhoneDriver<'a> {
                             PhontrolError::new("io_error", format!("Temp write error: {e}"))
                         })?;
                         let boxes = run_ocr(tmp.path(), ocr_rem.min(8.0))?;
-                        got_any_source = true;
                         for oe in ocr_boxes_to_elements(&boxes, &pw_rects) {
-                            if !oe.label.is_empty() {
-                                searchable.push(oe.label);
+                            for t in oe.searchable_texts() {
+                                searchable.push(t.to_string());
+                                got_any_source = true;
                             }
                         }
                     }
 
-                    if !got_any_source && (text.is_some() || gone.is_some()) {
+                    if need_text && (!got_any_source || (gone.is_some() && searchable.is_empty())) {
                         predicates_ok = false;
                         streak = 0;
                         prev_tree_sig = None;
@@ -2047,12 +2131,25 @@ impl<'a> PhoneDriver<'a> {
                     }
                 }
 
+                let mut matched_any: Option<String> = None;
                 if predicates_ok && let Some(t) = text {
                     let needle = t.to_lowercase();
                     if !searchable
                         .iter()
                         .any(|s| s.to_lowercase().contains(&needle))
                     {
+                        predicates_ok = false;
+                    }
+                }
+                if predicates_ok && !any_text.is_empty() {
+                    matched_any = any_text.iter().find_map(|pat| {
+                        let needle = pat.to_lowercase();
+                        searchable
+                            .iter()
+                            .any(|s| s.to_lowercase().contains(&needle))
+                            .then(|| pat.clone())
+                    });
+                    if matched_any.is_none() {
                         predicates_ok = false;
                     }
                 }
@@ -2116,6 +2213,29 @@ impl<'a> PhoneDriver<'a> {
                     }
                 }
 
+                // Post-capture window consistency check (High #5): ensure foreground app/window
+                // did not change mid-dump so predicates never combine package A with text from B.
+                if predicates_ok && (need_tree || stable_frame || change) {
+                    let check_rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f64();
+                    if check_rem <= 0.0 {
+                        return Ok(None);
+                    }
+                    let meta_after = self
+                        .adb
+                        .screen_meta(&self.device.serial, check_rem.min(5.0))?;
+                    if meta_after.app_pkg != meta.app_pkg
+                        || meta_after.focus_window != meta.focus_window
+                    {
+                        predicates_ok = false;
+                        streak = 0;
+                        prev_tree_sig = None;
+                        prev_frame = None;
+                        last_state["last_error"] = json!("window_transition");
+                    }
+                }
+
                 if Instant::now() > deadline {
                     return Err(PhontrolError::timeout(
                         format!(
@@ -2129,12 +2249,16 @@ impl<'a> PhoneDriver<'a> {
                 if predicates_ok {
                     streak += 1;
                     if streak >= required_streak {
-                        return Ok(Some(json!({
+                        let mut out = json!({
                             "matched": true,
                             "elapsed_sec": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
                             "samples": streak,
                             "app_pkg": meta.app_pkg,
-                        })));
+                        });
+                        if let Some(ref mt) = matched_any {
+                            out["matched_text"] = json!(mt);
+                        }
+                        return Ok(Some(out));
                     }
                 } else {
                     streak = 0;
@@ -2761,6 +2885,706 @@ impl<'a> PhoneDriver<'a> {
             "filled_count": filled.len(),
             "filled": filled,
             "submitted": submitted,
+        }))
+    }
+
+    /// Zero-mutation targeted text search returning matching elements with live `[epoch.n]` refs
+    /// and coordinates without dumping the full UI tree.
+    pub fn find_text(&self, query: &str, exact: bool, ocr_mode: &str) -> Result<Value> {
+        self.find_text_limited(query, exact, ocr_mode, 50)
+    }
+
+    pub fn find_text_limited(
+        &self,
+        query: &str,
+        exact: bool,
+        ocr_mode: &str,
+        max_matches: usize,
+    ) -> Result<Value> {
+        let needle = query.trim();
+        if needle.is_empty() {
+            return Err(PhontrolError::validation(
+                "invalid_query",
+                "Query string cannot be empty.",
+            ));
+        }
+        if !(1..=200).contains(&max_matches) {
+            return Err(PhontrolError::validation(
+                "invalid_max_matches",
+                "--max-matches must be in 1..=200.",
+            ));
+        }
+        let needle_low = needle.to_lowercase();
+
+        let capture_certain = |mode: &str| -> Result<ScreenSnapshot> {
+            let (mut s, _, _) = self.capture_snapshot_once(mode, 15.0)?;
+            if s.capture_uncertain {
+                thread::sleep(Duration::from_millis(120));
+                s = self.capture_snapshot_once(mode, 15.0)?.0;
+            }
+            if s.capture_uncertain {
+                return Err(PhontrolError::new(
+                    "capture_uncertain",
+                    "Screen changed mid-capture across two attempts.",
+                ));
+            }
+            Ok(s)
+        };
+
+        let first_mode = if ocr_mode == "on" { "on" } else { "off" };
+        let mut ocr_ran = first_mode == "on";
+        let mut snap = capture_certain(first_mode)?;
+
+        let mut tree_hit_indices: Vec<usize> = snap
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.matches_query(&needle_low, exact))
+            .map(|(i, _)| i)
+            .collect();
+
+        if tree_hit_indices.is_empty() && ocr_mode == "fallback" {
+            ocr_ran = true;
+            snap = capture_certain("on")?;
+            tree_hit_indices = snap
+                .elements
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.matches_query(&needle_low, exact))
+                .map(|(i, _)| i)
+                .collect();
+        }
+
+        let ocr_hits: Vec<Element> = snap
+            .ocr_elements
+            .iter()
+            .filter(|o| {
+                o.matches_query(&needle_low, exact)
+                    && !tree_hit_indices.iter().any(|&ti| {
+                        let t = &snap.elements[ti];
+                        t.display_match_label()
+                            .trim()
+                            .eq_ignore_ascii_case(o.display_match_label().trim())
+                            && t.bounds.intersects(&o.bounds)
+                    })
+            })
+            .cloned()
+            .collect();
+
+        let total_matches = tree_hit_indices.len() + ocr_hits.len();
+
+        // On zero matches, do NOT touch refs.json (Medium #3).
+        if total_matches == 0 {
+            let cur = self.store.peek_refs_readonly();
+            return Ok(json!({
+                "query": query,
+                "exact": exact,
+                "ocr_used": ocr_ran,
+                "app_pkg": snap.app_pkg,
+                "epoch": cur.as_ref().map(|s| s.epoch).unwrap_or(1),
+                "gen": cur.as_ref().map(|s| s.generation).unwrap_or(0),
+                "total_matches": 0,
+                "count": 0,
+                "truncated": false,
+                "matches": [],
+            }));
+        }
+
+        // Only assign/persist refs for the matched tree elements when tree hits exist!
+        let (epoch, generation) = if !tree_hit_indices.is_empty() {
+            let mut state = self.store.load_refs()?;
+            state.generation += 1;
+            state.next_ref = assign_refs(
+                &mut snap.elements,
+                &snap.app_pkg,
+                snap.rotation,
+                state.epoch,
+                state.generation,
+                state.next_ref,
+                &mut state.ref_map,
+            );
+            let matched_elems: Vec<Element> = tree_hit_indices
+                .iter()
+                .take(max_matches)
+                .map(|&i| snap.elements[i].clone())
+                .collect();
+            self.store
+                .update_ref_details(&mut state, &snap, &matched_elems);
+            self.store.save_refs(&state)?;
+            (state.epoch, state.generation)
+        } else {
+            let cur = self.store.peek_refs_readonly();
+            (
+                cur.as_ref().map(|s| s.epoch).unwrap_or(1),
+                cur.as_ref().map(|s| s.generation).unwrap_or(0),
+            )
+        };
+
+        let mut hits: Vec<Element> = tree_hit_indices
+            .into_iter()
+            .map(|i| snap.elements[i].clone())
+            .collect();
+        hits.extend(ocr_hits);
+        let truncated = hits.len() > max_matches;
+        hits.truncate(max_matches);
+
+        let match_json: Vec<Value> = hits
+            .iter()
+            .map(|e| {
+                json!({
+                    "ref": if e.ref_id.is_empty() { Value::Null } else { json!(e.ref_id) },
+                    "role": e.role,
+                    "label": e.display_match_label(),
+                    "source": e.source,
+                    "x": e.bounds.cx(),
+                    "y": e.bounds.cy(),
+                    "bounds": [e.bounds.x, e.bounds.y, e.bounds.w, e.bounds.h],
+                    "states": e.states,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "query": query,
+            "exact": exact,
+            "ocr_used": ocr_ran,
+            "app_pkg": snap.app_pkg,
+            "epoch": epoch,
+            "gen": generation,
+            "total_matches": total_matches,
+            "count": match_json.len(),
+            "truncated": truncated,
+            "matches": match_json,
+        }))
+    }
+
+    /// Scroll step-by-step until an element matching `query` appears (stopping early on
+    /// end-of-list or app change), returning a verified ref and optionally tapping it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scroll_to(
+        &self,
+        query: &str,
+        direction: &str,
+        max_scrolls: usize,
+        distance: f64,
+        exact: bool,
+        use_ocr: bool,
+        tap: bool,
+    ) -> Result<Value> {
+        let needle = query.trim();
+        if needle.is_empty() {
+            return Err(PhontrolError::validation(
+                "invalid_query",
+                "Query string cannot be empty.",
+            ));
+        }
+        if !matches!(direction, "down" | "up" | "left" | "right") {
+            return Err(PhontrolError::validation(
+                "invalid_direction",
+                format!(
+                    "Invalid scroll direction {direction:?}; expected down, up, left, or right."
+                ),
+            ));
+        }
+        if max_scrolls > 30 {
+            return Err(PhontrolError::validation(
+                "invalid_max_scrolls",
+                "--max-scrolls must be in 0..=30.",
+            ));
+        }
+        if !distance.is_finite() || !(0.1..=0.9).contains(&distance) {
+            return Err(PhontrolError::validation(
+                "invalid_distance",
+                "--distance must be in 0.1..=0.9.",
+            ));
+        }
+
+        let needle_low = needle.to_lowercase();
+        let ocr_mode = if use_ocr { "on" } else { "off" };
+
+        let capture_certain = || -> Result<ScreenSnapshot> {
+            let (mut s, _, _) = self.capture_snapshot_once(ocr_mode, 15.0)?;
+            if s.capture_uncertain {
+                thread::sleep(Duration::from_millis(120));
+                s = self.capture_snapshot_once(ocr_mode, 15.0)?.0;
+            }
+            if s.capture_uncertain {
+                return Err(PhontrolError::new(
+                    "capture_uncertain",
+                    "Screen changed mid-capture across two attempts.",
+                ));
+            }
+            Ok(s)
+        };
+
+        let mut initial_app = String::new();
+        let mut prev_sig: Option<Vec<String>> = None;
+        let mut scrolls_done = 0usize;
+        let mut stop_reason = "max_scrolls";
+
+        for step in 0..=max_scrolls {
+            if step > 0 {
+                self.scroll(direction, distance, 350)?;
+                scrolls_done += 1;
+                thread::sleep(Duration::from_millis(350));
+            }
+
+            let mut snap = capture_certain()?;
+            if step == 0 {
+                initial_app = snap.app_pkg.clone();
+            } else if !initial_app.is_empty()
+                && !snap.app_pkg.is_empty()
+                && snap.app_pkg != initial_app
+            {
+                stop_reason = "app_changed";
+                break;
+            }
+
+            let tree_hit_indices: Vec<usize> = snap
+                .elements
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.matches_query(&needle_low, exact))
+                .map(|(i, _)| i)
+                .collect();
+            let ocr_hits: Vec<Element> = snap
+                .ocr_elements
+                .iter()
+                .filter(|o| {
+                    o.matches_query(&needle_low, exact)
+                        && !tree_hit_indices.iter().any(|&ti| {
+                            let t = &snap.elements[ti];
+                            t.display_match_label()
+                                .trim()
+                                .eq_ignore_ascii_case(o.display_match_label().trim())
+                                && t.bounds.intersects(&o.bounds)
+                        })
+                })
+                .cloned()
+                .collect();
+
+            let total_hits = tree_hit_indices.len() + ocr_hits.len();
+            if total_hits > 0 {
+                #[derive(Clone, Copy)]
+                enum CandidateSrc {
+                    Tree(usize),
+                    Ocr,
+                }
+                let mut all_cands: Vec<(CandidateSrc, &Element)> = Vec::with_capacity(total_hits);
+                for &ti in &tree_hit_indices {
+                    all_cands.push((CandidateSrc::Tree(ti), &snap.elements[ti]));
+                }
+                for oe in &ocr_hits {
+                    all_cands.push((CandidateSrc::Ocr, oe));
+                }
+
+                // Disambiguate BEFORE mutating refs.json (Medium #3):
+                // Prefer exact match, then interactive; fail closed on --tap if ambiguous.
+                let chosen_idx_in_all: usize = if all_cands.len() == 1 {
+                    0
+                } else {
+                    let exact_idxs: Vec<usize> = all_cands
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, e))| e.matches_query(&needle_low, true))
+                        .map(|(i, _)| i)
+                        .collect();
+                    let pool: Vec<usize> = if !exact_idxs.is_empty() {
+                        exact_idxs
+                    } else {
+                        (0..all_cands.len()).collect()
+                    };
+                    if pool.len() == 1 {
+                        pool[0]
+                    } else {
+                        let interactive_idxs: Vec<usize> = pool
+                            .iter()
+                            .copied()
+                            .filter(|&i| is_interactive_element(all_cands[i].1))
+                            .collect();
+                        if interactive_idxs.len() == 1 {
+                            interactive_idxs[0]
+                        } else if tap {
+                            let preview: Vec<String> = pool
+                                .iter()
+                                .take(5)
+                                .map(|&i| {
+                                    let e = all_cands[i].1;
+                                    format!(
+                                        "{} {:?} @{},{}",
+                                        e.role,
+                                        e.display_match_label(),
+                                        e.bounds.cx(),
+                                        e.bounds.cy()
+                                    )
+                                })
+                                .collect();
+                            return Err(PhontrolError::validation(
+                                "ambiguous_match",
+                                format!(
+                                    "Found {} matches for {query:?} after {scrolls_done} scroll(s); refusing to guess on --tap: {}",
+                                    pool.len(),
+                                    preview.join("; ")
+                                ),
+                            ));
+                        } else {
+                            pool[0]
+                        }
+                    }
+                };
+
+                let chosen_src = all_cands[chosen_idx_in_all].0;
+                let chosen_preview = all_cands[chosen_idx_in_all].1.clone();
+
+                // Check disabled state BEFORE mutating refs.json (High #1 + Medium #3):
+                // For OCR hits, also block if overlapping any disabled tree control!
+                if tap {
+                    let is_disabled = chosen_preview.states.iter().any(|s| s == "disabled")
+                        || (matches!(chosen_src, CandidateSrc::Ocr)
+                            && snap.elements.iter().any(|te| {
+                                te.states.iter().any(|s| s == "disabled")
+                                    && te.bounds.intersects(&chosen_preview.bounds)
+                            }));
+                    if is_disabled {
+                        return Err(PhontrolError::validation(
+                            "element_disabled",
+                            format!(
+                                "Matched element {:?} is disabled; refusing to tap.",
+                                chosen_preview.display_match_label()
+                            ),
+                        ));
+                    }
+                }
+
+                // Persist ref ONLY for the winning tree element (never on rejected/ambiguous/disabled).
+                let chosen_ref = if let CandidateSrc::Tree(ti) = chosen_src {
+                    let mut state = self.store.load_refs()?;
+                    state.generation += 1;
+                    state.next_ref = assign_refs(
+                        &mut snap.elements,
+                        &snap.app_pkg,
+                        snap.rotation,
+                        state.epoch,
+                        state.generation,
+                        state.next_ref,
+                        &mut state.ref_map,
+                    );
+                    let winner = snap.elements[ti].clone();
+                    self.store
+                        .update_ref_details(&mut state, &snap, std::slice::from_ref(&winner));
+                    self.store.save_refs(&state)?;
+                    Some(winner.ref_id)
+                } else {
+                    None
+                };
+
+                let mut tapped = false;
+                let mut final_x = chosen_preview.bounds.cx();
+                let mut final_y = chosen_preview.bounds.cy();
+
+                if tap {
+                    if let Some(ref ref_id) = chosen_ref {
+                        // Re-verify live tree element (enabled + same identity) right before tap (High #1)!
+                        let (live_snap, _, _) = self.capture_snapshot_once("off", 10.0)?;
+                        if live_snap.capture_uncertain
+                            || (!snap.app_pkg.is_empty()
+                                && !live_snap.app_pkg.is_empty()
+                                && live_snap.app_pkg != snap.app_pkg)
+                        {
+                            return Err(PhontrolError::new(
+                                "stale_ref",
+                                "Screen or app changed before tapping scroll-to target.",
+                            ));
+                        }
+                        if let Some(live_match) = live_snap.elements.iter().find(|e| {
+                            e.identity_key(&live_snap.app_pkg, live_snap.rotation)
+                                == chosen_preview.identity_key(&snap.app_pkg, snap.rotation)
+                        }) && live_match.states.iter().any(|s| s == "disabled")
+                        {
+                            return Err(PhontrolError::validation(
+                                "element_disabled",
+                                format!(
+                                    "Matched element {:?} became disabled before tap.",
+                                    chosen_preview.display_match_label()
+                                ),
+                            ));
+                        }
+                        let tap_res = self.tap(ref_id, None, false, true, false)?;
+                        final_x = tap_res["x"].as_i64().unwrap_or(final_x as i64) as i32;
+                        final_y = tap_res["y"].as_i64().unwrap_or(final_y as i64) as i32;
+                        tapped = true;
+                    } else {
+                        // OCR hit: re-verify foreground app and confirm no live disabled tree
+                        // control overlaps the target right before tapping (High #1).
+                        let (live_snap, _, _) = self.capture_snapshot_once("off", 10.0)?;
+                        if live_snap.capture_uncertain
+                            || (!snap.app_pkg.is_empty()
+                                && !live_snap.app_pkg.is_empty()
+                                && live_snap.app_pkg != snap.app_pkg)
+                        {
+                            return Err(PhontrolError::new(
+                                "stale_ref",
+                                "Foreground app changed before tapping OCR scroll-to target.",
+                            ));
+                        }
+                        if live_snap.elements.iter().any(|te| {
+                            te.states.iter().any(|s| s == "disabled")
+                                && te.bounds.intersects(&chosen_preview.bounds)
+                        }) {
+                            return Err(PhontrolError::validation(
+                                "element_disabled",
+                                format!(
+                                    "OCR target {:?} overlaps a disabled control; refusing to tap.",
+                                    chosen_preview.display_match_label()
+                                ),
+                            ));
+                        }
+                        let coord = format!("{final_x},{final_y}");
+                        self.tap(&coord, None, false, false, false)?;
+                        tapped = true;
+                    }
+                }
+
+                return Ok(json!({
+                    "found": true,
+                    "query": query,
+                    "scrolls": scrolls_done,
+                    "app_pkg": snap.app_pkg,
+                    "ref": chosen_ref,
+                    "matched_label": chosen_preview.display_match_label(),
+                    "role": chosen_preview.role,
+                    "source": chosen_preview.source,
+                    "x": final_x,
+                    "y": final_y,
+                    "match_count": total_hits,
+                    "tapped": tapped,
+                }));
+            }
+
+            // Detect end of scrollable container ONLY when viewport produced usable evidence (Medium #2).
+            let mut sig: Vec<String> = snap
+                .elements
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}\0{}\0{}\0{},{},{},{}",
+                        e.role,
+                        e.display_match_label(),
+                        e.resource_id,
+                        e.bounds.x,
+                        e.bounds.y,
+                        e.bounds.w,
+                        e.bounds.h
+                    )
+                })
+                .collect();
+            if use_ocr {
+                for o in &snap.ocr_elements {
+                    sig.push(format!(
+                        "ocr\0{}\0{},{}",
+                        o.display_match_label(),
+                        o.bounds.x,
+                        o.bounds.y
+                    ));
+                }
+            }
+            if !sig.is_empty() && prev_sig.as_ref() == Some(&sig) {
+                stop_reason = "end_of_list";
+                break;
+            }
+            if !sig.is_empty() {
+                prev_sig = Some(sig);
+            }
+        }
+
+        Err(PhontrolError::validation(
+            "not_found",
+            format!("Could not find {query:?} after {scrolls_done} scroll(s) ({stop_reason})."),
+        )
+        .with_data(json!({
+            "found": false,
+            "query": query,
+            "scrolls": scrolls_done,
+            "stop_reason": stop_reason,
+            "app_pkg": initial_app,
+        })))
+    }
+
+    /// 1-call multi-predicate state assertion for playbooks and QA checks.
+    pub fn assert_state(
+        &self,
+        text: &[String],
+        gone: &[String],
+        pkg: Option<&str>,
+        not_pkg: Option<&str>,
+        unlocked: bool,
+        use_ocr: bool,
+    ) -> Result<Value> {
+        if text.is_empty() && gone.is_empty() && pkg.is_none() && not_pkg.is_none() && !unlocked {
+            return Err(PhontrolError::validation(
+                "missing_predicate",
+                "Specify at least one assert predicate: --text, --gone, --pkg, --not-pkg, or --unlocked.",
+            ));
+        }
+        if text.len() > 20 || gone.len() > 20 {
+            return Err(PhontrolError::validation(
+                "too_many_predicates",
+                "Maximum 20 --text / --gone predicates per assert.",
+            ));
+        }
+        for s in text.iter().chain(gone.iter()) {
+            if s.trim().is_empty() {
+                return Err(PhontrolError::validation(
+                    "invalid_predicate",
+                    "Assert --text / --gone values cannot be blank.",
+                ));
+            }
+        }
+        if let Some(p) = pkg {
+            validate_package_name(p)?;
+        }
+        if let Some(np) = not_pkg {
+            validate_package_name(np)?;
+        }
+        if let (Some(p), Some(np)) = (pkg, not_pkg)
+            && p == np
+        {
+            return Err(PhontrolError::validation(
+                "conflicting_predicates",
+                "--pkg and --not-pkg cannot specify the same package.",
+            ));
+        }
+
+        let need_text = !text.is_empty() || !gone.is_empty();
+        let meta = self.adb.screen_meta(&self.device.serial, 8.0)?;
+        let (app_pkg, locked, lock_known, searchable) = if need_text {
+            let mode = if use_ocr { "on" } else { "off" };
+            let (mut snap, _, _) = self.capture_snapshot_once(mode, 15.0)?;
+            if snap.capture_uncertain {
+                thread::sleep(Duration::from_millis(120));
+                snap = self.capture_snapshot_once(mode, 15.0)?.0;
+            }
+            if snap.capture_uncertain {
+                return Err(PhontrolError::new(
+                    "capture_uncertain",
+                    "Screen changed mid-capture across two attempts.",
+                ));
+            }
+            let meta_after = self.adb.screen_meta(&self.device.serial, 6.0)?;
+            let mut texts = Vec::new();
+            for e in &snap.elements {
+                for t in e.searchable_texts() {
+                    texts.push(t.to_string());
+                }
+            }
+            for o in &snap.ocr_elements {
+                for t in o.searchable_texts() {
+                    texts.push(t.to_string());
+                }
+            }
+            (
+                snap.app_pkg,
+                meta_after.locked,
+                meta_after.lock_known,
+                texts,
+            )
+        } else {
+            (meta.app_pkg, meta.locked, meta.lock_known, Vec::new())
+        };
+
+        let mut checks: Vec<Value> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+
+        if unlocked {
+            // Require affirmative unlocked evidence (High #4).
+            let ok = lock_known && !locked;
+            if !ok {
+                let reason = if !lock_known {
+                    "unlocked: lock state unknown (no keyguard markers in dumpsys window)"
+                } else {
+                    "unlocked: screen is locked"
+                };
+                failed.push(reason.to_string());
+            }
+            checks.push(json!({
+                "check": "unlocked",
+                "passed": ok,
+                "lock_known": lock_known,
+                "actual": if lock_known { json!(!locked) } else { Value::Null },
+            }));
+        }
+        if let Some(expected) = pkg {
+            let ok = app_pkg == expected;
+            if !ok {
+                failed.push(format!("pkg: expected {expected:?}, got {app_pkg:?}"));
+            }
+            checks.push(json!({
+                "check": "pkg",
+                "expected": expected,
+                "actual": app_pkg,
+                "passed": ok,
+            }));
+        }
+        if let Some(forbidden) = not_pkg {
+            let ok = !app_pkg.is_empty() && app_pkg != forbidden;
+            if !ok {
+                failed.push(format!(
+                    "not_pkg: foreground app is {app_pkg:?} (forbidden {forbidden:?})"
+                ));
+            }
+            checks.push(json!({
+                "check": "not_pkg",
+                "forbidden": forbidden,
+                "actual": app_pkg,
+                "passed": ok,
+            }));
+        }
+        let has_text_evidence = !searchable.is_empty();
+        for pat in text {
+            let needle = pat.to_lowercase();
+            let ok = has_text_evidence
+                && searchable
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&needle));
+            if !ok {
+                failed.push(format!("text missing: {pat:?}"));
+            }
+            checks.push(json!({
+                "check": "text",
+                "expected": pat,
+                "passed": ok,
+            }));
+        }
+        for pat in gone {
+            let needle = pat.to_lowercase();
+            // Fail closed whenever there is no usable text evidence (High #3).
+            let ok = has_text_evidence
+                && !searchable
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&needle));
+            if !ok {
+                let reason = if !has_text_evidence {
+                    format!("gone {pat:?}: no visible UI/OCR text evidence (cannot verify absence)")
+                } else {
+                    format!("text still present: {pat:?}")
+                };
+                failed.push(reason);
+            }
+            checks.push(json!({
+                "check": "gone",
+                "forbidden": pat,
+                "passed": ok,
+            }));
+        }
+
+        let passed = failed.is_empty();
+        Ok(json!({
+            "passed": passed,
+            "app_pkg": app_pkg,
+            "locked": locked,
+            "lock_known": lock_known,
+            "checks": checks,
+            "failed_checks": failed,
         }))
     }
 }

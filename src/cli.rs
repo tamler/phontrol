@@ -133,6 +133,24 @@ pub enum Commands {
     /// Find text in UI tree (or OCR) and tap it in a single turn.
     #[command(name = "tap-text")]
     TapText(Box<TapTextArgs>),
+    /// Search the current screen for text without tapping; returns live [epoch.n] refs and coordinates.
+    #[command(name = "find-text")]
+    FindText {
+        query: String,
+        #[arg(long)]
+        exact: bool,
+        #[arg(long)]
+        ocr: bool,
+        #[arg(long)]
+        ocr_fallback: bool,
+        #[arg(long, default_value_t = 50)]
+        max_matches: usize,
+    },
+    /// Scroll step-by-step until matching text appears (stopping early at end-of-list) and optionally tap it.
+    #[command(name = "scroll-to")]
+    ScrollTo(Box<ScrollToArgs>),
+    /// 1-call deterministic state assertion (exits 0 if all predicates pass, 2 on failure).
+    Assert(Box<AssertArgs>),
     /// Fill multiple labeled form inputs in 1 turn with upfront preflight matching and optional submit.
     Fill(Box<FillArgs>),
     /// Locate an icon or sprite template PNG on the current screen (and optionally tap it).
@@ -506,6 +524,52 @@ pub struct TapTextArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct ScrollToArgs {
+    pub query: String,
+    #[arg(long, default_value = "down", value_parser = ["down", "up", "left", "right"])]
+    pub direction: String,
+    #[arg(long, default_value_t = 6)]
+    pub max_scrolls: usize,
+    #[arg(long, default_value_t = 0.6)]
+    pub distance: f64,
+    #[arg(long)]
+    pub exact: bool,
+    #[arg(long)]
+    pub ocr: bool,
+    #[arg(long)]
+    pub tap: bool,
+    /// Capture an inline post-action screen diff in the same turn.
+    #[arg(long)]
+    pub after: bool,
+    #[arg(long, default_value_t = 350)]
+    pub after_ms: u64,
+    #[arg(long, default_value = "default")]
+    pub session: String,
+}
+
+#[derive(Args, Debug)]
+pub struct AssertArgs {
+    /// Require text to be present on screen (repeatable).
+    #[arg(long = "text")]
+    pub text: Vec<String>,
+    /// Require text to be absent from screen (repeatable).
+    #[arg(long = "gone")]
+    pub gone: Vec<String>,
+    /// Require foreground package to equal this package name.
+    #[arg(long)]
+    pub pkg: Option<String>,
+    /// Require foreground package NOT to equal this package name.
+    #[arg(long = "not-pkg")]
+    pub not_pkg: Option<String>,
+    /// Require device screen to be unlocked.
+    #[arg(long)]
+    pub unlocked: bool,
+    /// Include local OCR alongside UI accessibility text.
+    #[arg(long)]
+    pub ocr: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct FillArgs {
     /// Repeatable `Label=Value` assignment matched against input label, hint, or resource-id tail.
     #[arg(long = "field", required = true)]
@@ -548,10 +612,16 @@ pub struct ShareArgs {
 pub struct WaitArgs {
     #[arg(long)]
     pub text: Option<String>,
+    /// Match as soon as ANY of these texts appear on screen (repeatable).
+    #[arg(long = "any-text")]
+    pub any_text: Vec<String>,
     #[arg(long)]
     pub gone: Option<String>,
     #[arg(long)]
     pub pkg: Option<String>,
+    /// Match when foreground package is no longer this package name.
+    #[arg(long = "not-pkg")]
+    pub not_pkg: Option<String>,
     #[arg(long)]
     pub settle: bool,
     #[arg(long)]
@@ -1157,6 +1227,9 @@ fn command_label(cmd: &Commands) -> &'static str {
         Commands::Tap { .. } => "tap",
         Commands::Hold { .. } => "hold",
         Commands::TapText(_) => "tap-text",
+        Commands::FindText { .. } => "find-text",
+        Commands::ScrollTo(_) => "scroll-to",
+        Commands::Assert(_) => "assert",
         Commands::Fill(_) => "fill",
         Commands::FindImage { .. } => "find-image",
         Commands::ReadList { .. } => "read-list",
@@ -1623,6 +1696,191 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             );
             maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
             emit_ok(as_json, "tap-text", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::FindText {
+            query,
+            exact,
+            ocr,
+            ocr_fallback,
+            max_matches,
+        } => {
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let ocr_mode = if *ocr {
+                "on"
+            } else if *ocr_fallback {
+                "fallback"
+            } else {
+                "off"
+            };
+            let res = drv.find_text_limited(query, *exact, ocr_mode, *max_matches)?;
+            let mut lines = Vec::new();
+            if let Some(arr) = res["matches"].as_array() {
+                for m in arr {
+                    let r = m["ref"]
+                        .as_str()
+                        .map(|s| format!("[{s}] "))
+                        .unwrap_or_default();
+                    let role = sanitize_terminal_text(m["role"].as_str().unwrap_or(""), false);
+                    let lbl = sanitize_terminal_text(m["label"].as_str().unwrap_or(""), false);
+                    lines.push(format!("{r}{role} {lbl:?} @{},{}", m["x"], m["y"]));
+                }
+            }
+            if res["truncated"].as_bool() == Some(true) {
+                lines.push(format!(
+                    "... truncated ({} of {} matches; pass --max-matches to increase)",
+                    res["count"], res["total_matches"]
+                ));
+            }
+            let text = if lines.is_empty() {
+                format!("(0 matches for {query:?})")
+            } else {
+                lines.join("\n")
+            };
+            emit_ok(as_json, "find-text", res, &text, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::ScrollTo(args) => {
+            let ScrollToArgs {
+                query,
+                direction,
+                max_scrolls,
+                distance,
+                exact,
+                ocr,
+                tap,
+                after,
+                after_ms,
+                session,
+            } = args.as_ref();
+            validate_after_ms(*after, *after_ms)?;
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let mut res = drv.scroll_to(
+                query,
+                direction,
+                *max_scrolls,
+                *distance,
+                *exact,
+                *ocr,
+                *tap,
+            )?;
+            let mut step = json!({
+                "action": "scroll_to",
+                "query": query,
+                "direction": direction,
+                "max_scrolls": max_scrolls,
+                "distance": distance,
+            });
+            if *exact {
+                step["exact"] = json!(true);
+            }
+            if *ocr {
+                step["ocr"] = json!(true);
+            }
+            if *tap {
+                step["tap"] = json!(true);
+            }
+            let ref_note = res["ref"]
+                .as_str()
+                .map(|r| format!("[{r}] "))
+                .unwrap_or_default();
+            let tapped_note = if res["tapped"].as_bool() == Some(true) {
+                " (tapped)"
+            } else {
+                ""
+            };
+            let mut msg = format!(
+                "found {ref_note}{:?} @{},{} after {} scroll(s){tapped_note}",
+                sanitize_terminal_text(res["matched_label"].as_str().unwrap_or(""), false),
+                res["x"],
+                res["y"],
+                res["scrolls"]
+            );
+            // Never hide a completed scroll/tap action if macro journal append fails (High #2)!
+            if let Err(rec_err) = macro_record_step(&store, step) {
+                res["action_completed"] = json!(true);
+                res["recording_error"] = json!({
+                    "code": rec_err.code,
+                    "message": rec_err.message,
+                });
+                msg.push_str(&format!(
+                    "\n[macro recording failed (action completed — do not retry blindly): {} ({})]",
+                    rec_err.code,
+                    sanitize_terminal_text(&rec_err.message, false)
+                ));
+            }
+            maybe_attach_after(&drv, &mut res, &mut msg, *after, *after_ms, session)?;
+            emit_ok(as_json, "scroll-to", res, &msg, Some(&dev.serial));
+            Ok(EXIT_OK)
+        }
+        Commands::Assert(args) => {
+            let AssertArgs {
+                text,
+                gone,
+                pkg,
+                not_pkg,
+                unlocked,
+                ocr,
+            } = args.as_ref();
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            // Acquire device lock before observing/recording so macro steps stay ordered (Medium #1).
+            let _g = store.lock(lock_to)?;
+            let res = drv.assert_state(
+                text,
+                gone,
+                pkg.as_deref(),
+                not_pkg.as_deref(),
+                *unlocked,
+                *ocr,
+            )?;
+            if res["passed"].as_bool() != Some(true) {
+                let reasons: Vec<String> = res["failed_checks"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| sanitize_terminal_text(s, false))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Err(PhontrolError::validation(
+                    "assertion_failed",
+                    format!("Assertion failed: {}", reasons.join("; ")),
+                )
+                .with_data(res));
+            }
+            // Only record passing assertions in macro journals (Medium #1).
+            let mut step = json!({ "action": "assert" });
+            if !text.is_empty() {
+                step["text"] = json!(text);
+            }
+            if !gone.is_empty() {
+                step["gone"] = json!(gone);
+            }
+            if let Some(p) = pkg {
+                step["pkg"] = json!(p);
+            }
+            if let Some(np) = not_pkg {
+                step["not_pkg"] = json!(np);
+            }
+            if *unlocked {
+                step["unlocked"] = json!(true);
+            }
+            if *ocr {
+                step["ocr"] = json!(true);
+            }
+            macro_record_step(&store, step)?;
+            let cnt = res["checks"].as_array().map(Vec::len).unwrap_or(0);
+            let msg = format!(
+                "assert ok ({cnt} check(s), app={})",
+                sanitize_terminal_text(res["app_pkg"].as_str().unwrap_or(""), false)
+            );
+            emit_ok(as_json, "assert", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)
         }
         Commands::Fill(args) => {
@@ -2221,8 +2479,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Commands::Wait(args) => {
             let WaitArgs {
                 text,
+                any_text,
                 gone,
                 pkg,
+                not_pkg,
                 settle,
                 stable_frame,
                 change,
@@ -2237,10 +2497,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let (adb, dev, store) = make_driver(cli, timeout.min(10.0))?;
             let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
             let _g = store.lock(lock_to.min(*timeout))?;
-            let res = drv.wait_for(
+            let res = drv.wait_for_extended(
                 text.as_deref(),
+                any_text,
                 gone.as_deref(),
                 pkg.as_deref(),
+                not_pkg.as_deref(),
                 *settle,
                 *stable_frame,
                 *change,
@@ -2262,11 +2524,17 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             if let Some(t) = text {
                 step["text"] = json!(t);
             }
+            if !any_text.is_empty() {
+                step["any_text"] = json!(any_text);
+            }
             if let Some(g) = gone {
                 step["gone"] = json!(g);
             }
             if let Some(p) = pkg {
                 step["pkg"] = json!(p);
+            }
+            if let Some(np) = not_pkg {
+                step["not_pkg"] = json!(np);
             }
             if *settle {
                 step["settle"] = json!(true);
@@ -2287,10 +2555,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 step["allow_blank"] = json!(true);
             }
             macro_record_step(&store, step)?;
+            let matched_note = res["matched_text"]
+                .as_str()
+                .map(|m| format!(" text={:?}", sanitize_terminal_text(m, false)))
+                .unwrap_or_default();
             let msg = format!(
-                "matched in {}s (app={})",
+                "matched in {}s (app={}){matched_note}",
                 res["elapsed_sec"],
-                res["app_pkg"].as_str().unwrap_or("")
+                sanitize_terminal_text(res["app_pkg"].as_str().unwrap_or(""), false)
             );
             emit_ok(as_json, "wait", res, &msg, Some(&dev.serial));
             Ok(EXIT_OK)

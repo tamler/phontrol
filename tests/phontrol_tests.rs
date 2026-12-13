@@ -441,6 +441,8 @@ fn test_vision_crop_grid_annotations_and_template_match() {
         password: false,
         ref_id: "1.1".into(),
         dup_index: 0,
+        full_text: String::new(),
+        full_hint: String::new(),
     }];
     let (ann_img, anns) = draw_annotations(&scene, &elems, 1.0, (0, 0));
     assert_eq!(ann_img.width(), 360);
@@ -708,6 +710,8 @@ fn test_popups_otp_and_conditions() {
             password: false,
             ref_id: String::new(),
             dup_index: 0,
+            full_text: String::new(),
+            full_hint: String::new(),
         },
         Element {
             role: "button".into(),
@@ -726,6 +730,8 @@ fn test_popups_otp_and_conditions() {
             password: false,
             ref_id: String::new(),
             dup_index: 0,
+            full_text: String::new(),
+            full_hint: String::new(),
         },
     ];
     let allow = find_popup_action("com.android.permissioncontroller", &perm_elems, "allow", "")
@@ -755,6 +761,8 @@ fn test_popups_otp_and_conditions() {
         password: false,
         ref_id: String::new(),
         dup_index: 0,
+        full_text: String::new(),
+        full_hint: String::new(),
     }];
     for i in 0..10 {
         ordinary.push(Element {
@@ -774,6 +782,8 @@ fn test_popups_otp_and_conditions() {
             password: false,
             ref_id: String::new(),
             dup_index: 0,
+            full_text: String::new(),
+            full_hint: String::new(),
         });
     }
     assert!(
@@ -1144,6 +1154,8 @@ fn test_rust_codex_regressions() {
         password: false,
         ref_id: String::new(),
         dup_index: 0,
+        full_text: String::new(),
+        full_hint: String::new(),
     }];
     assert!(
         find_popup_action("com.evil.app", &spoof, "allow", "com.evil.app/.Pay")
@@ -2996,9 +3008,12 @@ NotificationRecord(0x2: pkg=com.whatsapp user=UserHandle{0} id=201 tag=null)
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names.len(), 22);
+    assert_eq!(tool_names.len(), 25);
     assert!(tool_names.contains(&"phontrol_digest"));
     assert!(tool_names.contains(&"phontrol_fill"));
+    assert!(tool_names.contains(&"phontrol_find_text"));
+    assert!(tool_names.contains(&"phontrol_scroll_to"));
+    assert!(tool_names.contains(&"phontrol_assert"));
 
     let empty_fill = handle_mcp_request(
         &mut sess,
@@ -3039,4 +3054,322 @@ NotificationRecord(0x2: pkg=com.whatsapp user=UserHandle{0} id=201 tag=null)
     )
     .unwrap();
     assert_eq!(blank_submit_mcp["error"]["code"], -32602);
+}
+
+#[test]
+fn test_v080_scroll_to_find_text_assert_and_wait_upgrades() {
+    use phontrol::batch::{execute_batch, parse_batch_document};
+    use phontrol::mcp::{McpSession, handle_mcp_request};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. `find_text`: zero-mutation query returning live [epoch.n] refs + exact/substring/0-match
+    let adb = MockAdb::new();
+    let dev = ResolvedDevice {
+        serial: adb.serial.clone(),
+        device_key: "hw_v080".into(),
+        hardware_serial: "HW80".into(),
+        hardware_id_available: true,
+        endpoint: adb.endpoint.clone(),
+    };
+    let store = DeviceStateStore::new(tmp.path().join("s080"), &dev.device_key).unwrap();
+    let mut drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+    drv.hierarchy_override = Some(Box::new(|_| {
+        Ok("<hierarchy rotation='0'>\
+            <node class='android.widget.TextView' text='Followers: 1,234' bounds='[20,80][400,140]'/>\
+            <node class='android.widget.Button' text='Follow' clickable='true' enabled='true' bounds='[500,80][700,140]'/>\
+            <node class='android.widget.Button' text='Disabled Action' clickable='true' enabled='false' bounds='[20,200][300,260]'/>\
+            </hierarchy>".into())
+    }));
+
+    let ft_sub = drv.find_text("follow", false, "off").unwrap();
+    assert_eq!(ft_sub["count"], 2);
+    assert!(ft_sub["matches"][0]["ref"].as_str().unwrap().contains('.'));
+    let ft_exact = drv.find_text("Follow", true, "off").unwrap();
+    assert_eq!(ft_exact["count"], 1);
+    assert_eq!(ft_exact["matches"][0]["x"], 600);
+    let ft_none = drv.find_text("NonExistentXYZ", false, "off").unwrap();
+    assert_eq!(ft_none["count"], 0);
+
+    // 2. `scroll_to`: 0 scrolls if already present; N scrolls + --tap; end_of_list early stop; disabled guard
+    let st0 = drv
+        .scroll_to("Follow", "down", 5, 0.6, true, false, false)
+        .unwrap();
+    assert_eq!(st0["found"], true);
+    assert_eq!(st0["scrolls"], 0);
+    assert_eq!(st0["tapped"], false);
+
+    // Disabled element fails closed on --tap
+    assert_eq!(
+        drv.scroll_to("Disabled Action", "down", 2, 0.6, true, false, true)
+            .unwrap_err()
+            .code,
+        "element_disabled"
+    );
+
+    // Multi-scroll find + tap: target appears after 2 swipes
+    let swipe_count = Rc::new(Cell::new(0usize));
+    let swipe_count_hook = swipe_count.clone();
+    let scroll_adb = MockAdb::new().with_hook(move |args| {
+        if args.join(" ").contains("input swipe") {
+            swipe_count_hook.set(swipe_count_hook.get() + 1);
+        }
+        None
+    });
+    let mut sdrv = PhoneDriver::new(
+        &scroll_adb,
+        dev.clone(),
+        DeviceStateStore::new(tmp.path().join("s080_scroll"), "hw_v080_s").unwrap(),
+    );
+    let swipe_count_h = swipe_count.clone();
+    sdrv.hierarchy_override = Some(Box::new(move |_| {
+        let n = swipe_count_h.get();
+        if n == 0 {
+            Ok("<hierarchy rotation='0'><node class='android.widget.TextView' text='Row 1' bounds='[20,100][600,180]'/></hierarchy>".into())
+        } else if n == 1 {
+            Ok("<hierarchy rotation='0'><node class='android.widget.TextView' text='Row 2' bounds='[20,100][600,180]'/></hierarchy>".into())
+        } else {
+            Ok("<hierarchy rotation='0'><node class='android.widget.Button' text='Save Changes' clickable='true' enabled='true' bounds='[100,600][500,700]'/></hierarchy>".into())
+        }
+    }));
+
+    let st_found = sdrv
+        .scroll_to("Save Changes", "down", 6, 0.6, true, false, true)
+        .unwrap();
+    assert_eq!(st_found["found"], true);
+    assert_eq!(st_found["scrolls"], 2);
+    assert_eq!(st_found["tapped"], true);
+    assert_eq!(st_found["x"], 300);
+    assert_eq!(st_found["y"], 650);
+
+    // End-of-list early stop: stops after 1 swipe when screen stops changing (instead of 10 swipes!)
+    let eol_swipes = Rc::new(Cell::new(0usize));
+    let eol_hook = eol_swipes.clone();
+    let eol_adb = MockAdb::new().with_hook(move |args| {
+        if args.join(" ").contains("input swipe") {
+            eol_hook.set(eol_hook.get() + 1);
+        }
+        None
+    });
+    let mut eol_drv = PhoneDriver::new(
+        &eol_adb,
+        dev.clone(),
+        DeviceStateStore::new(tmp.path().join("s080_eol"), "hw_v080_eol").unwrap(),
+    );
+    eol_drv.hierarchy_override = Some(Box::new(|_| {
+        Ok("<hierarchy rotation='0'><node class='android.widget.TextView' text='Bottom Row' bounds='[20,100][600,180]'/></hierarchy>".into())
+    }));
+    let eol_err = eol_drv
+        .scroll_to("Never Appears", "down", 10, 0.6, false, false, false)
+        .unwrap_err();
+    assert_eq!(eol_err.code, "not_found");
+    assert_eq!(eol_err.data.as_ref().unwrap()["stop_reason"], "end_of_list");
+    assert_eq!(eol_swipes.get(), 1);
+
+    // 3. `assert_state`: multi-predicate pass, failure details, empty-tree --gone fail-closed, conflict
+    assert_eq!(
+        drv.assert_state(
+            &[],
+            &[],
+            Some("com.example.app"),
+            Some("com.example.app"),
+            false,
+            false,
+        )
+        .unwrap_err()
+        .code,
+        "conflicting_predicates"
+    );
+    let a_ok = drv
+        .assert_state(
+            &["Followers".into()],
+            &["Error Toast".into()],
+            Some("com.example.app"),
+            Some("com.other.app"),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(a_ok["passed"], true);
+
+    let a_fail = drv
+        .assert_state(
+            &["Missing Banner".into()],
+            &["Follow".into()],
+            Some("com.wrong.pkg"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(a_fail["passed"], false);
+    assert_eq!(a_fail["failed_checks"].as_array().unwrap().len(), 3);
+
+    // Empty UI tree MUST fail closed on --gone
+    let mut empty_drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+    empty_drv.hierarchy_override = Some(Box::new(|_| Ok("<hierarchy rotation='0'/>".into())));
+    let a_empty = empty_drv
+        .assert_state(&[], &["Error".into()], None, None, false, false)
+        .unwrap();
+    assert_eq!(a_empty["passed"], false);
+
+    // 4. `wait_for_extended`: --any-text returns matched_text; --not-pkg waits for app transition
+    let w_any = drv
+        .wait_for_extended(
+            None,
+            &["Rate Limited".into(), "Followers".into()],
+            None,
+            None,
+            Some("com.splash.app"),
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            1,
+            1.5,
+            0.05,
+            2.0,
+        )
+        .unwrap();
+    assert_eq!(w_any["matched"], true);
+    assert_eq!(w_any["matched_text"], "Followers");
+
+    // 5. Batch execution supports `scroll_to`, `wait` (`any_text`/`not_pkg`), and `assert`
+    let batch_json = r#"[
+        {"action": "wait", "any_text": ["Nope", "Follow"], "not_pkg": "com.splash.app", "timeout": 2.0, "interval": 0.05},
+        {"action": "scroll_to", "query": "Follow", "exact": true, "max_scrolls": 2},
+        {"action": "assert", "text": ["Followers"], "gone": ["Crash"], "pkg": "com.example.app", "unlocked": true}
+    ]"#;
+    let steps = parse_batch_document(batch_json).unwrap();
+    let (rep, code) = execute_batch(&drv, &steps, false);
+    assert_eq!(code, 0);
+    assert_eq!(rep["executed"], 3);
+    assert_eq!(rep["failed"], 0);
+
+    // Failing assert in batch returns non-zero AND preserves structured failure `data` (Medium #7)
+    let bad_assert_steps =
+        parse_batch_document(r#"[{"action": "assert", "text": "DoesNotExist"}]"#).unwrap();
+    let (bad_rep, bad_code) = execute_batch(&drv, &bad_assert_steps, false);
+    assert_ne!(bad_code, 0);
+    assert_eq!(bad_rep["steps"][0]["data"]["passed"], false);
+
+    // Batch preflight rejects whitespace-only scroll_to.query BEFORE running earlier steps (Medium #4)
+    assert_eq!(
+        parse_batch_document(
+            r#"[{"action": "key", "key": "home"}, {"action": "scroll_to", "query": "   "}]"#
+        )
+        .unwrap_err()
+        .code,
+        "invalid_batch_step"
+    );
+
+    // High #3: Long >160-char label ending in "forbidden" + hint-only input caught by assert --gone & find_text!
+    let long_prefix = "x".repeat(180);
+    let long_xml = format!(
+        "<hierarchy rotation='0'>\
+         <node class='android.widget.TextView' text='{long_prefix} forbidden' bounds='[20,80][700,160]'/>\
+         <node class='android.widget.EditText' text='' hint='Search posts' clickable='true' enabled='true' bounds='[20,180][700,260]'/>\
+         </hierarchy>"
+    );
+    let fresh_store =
+        DeviceStateStore::new(tmp.path().join("s080_fresh_refs"), "hw_v080_fresh").unwrap();
+    let mut long_drv = PhoneDriver::new(&adb, dev.clone(), fresh_store.clone());
+    long_drv.hierarchy_override = Some(Box::new(move |_| Ok(long_xml.clone())));
+
+    // Medium #3: find_text miss MUST NOT create/mutate refs.json!
+    let ft_miss = long_drv.find_text("TotallyAbsent", false, "off").unwrap();
+    assert_eq!(ft_miss["count"], 0);
+    assert!(fresh_store.peek_refs_readonly().is_none());
+
+    // Long >160-char tail is matched by find_text AND fails assert --gone!
+    let ft_long = long_drv.find_text("forbidden", false, "off").unwrap();
+    assert_eq!(ft_long["count"], 1);
+    let gone_long = long_drv
+        .assert_state(&[], &["forbidden".into()], None, None, false, false)
+        .unwrap();
+    assert_eq!(gone_long["passed"], false);
+
+    // Hint-only input matched by assert --text and fails assert --gone!
+    let hint_ok = long_drv
+        .assert_state(&["Search posts".into()], &[], None, None, false, false)
+        .unwrap();
+    assert_eq!(hint_ok["passed"], true);
+    let hint_gone = long_drv
+        .assert_state(&[], &["Search posts".into()], None, None, false, false)
+        .unwrap();
+    assert_eq!(hint_gone["passed"], false);
+
+    // Low #1: find_text_limited truncates cleanly with total_matches & truncated flag
+    let ft_lim = drv.find_text_limited("follow", false, "off", 1).unwrap();
+    assert_eq!(ft_lim["total_matches"], 2);
+    assert_eq!(ft_lim["count"], 1);
+    assert_eq!(ft_lim["truncated"], true);
+
+    // High #4: unknown lock state (dumpsys window missing keyguard markers) MUST fail assert --unlocked!
+    let no_kg_adb = MockAdb::new().with_hook(|args| {
+        if args.join(" ").contains("dumpsys window") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "mCurrentFocus=Window{123 u0 com.example.app/.MainActivity}\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        None
+    });
+    let no_kg_drv = PhoneDriver::new(&no_kg_adb, dev.clone(), store.clone());
+    let unk_lock = no_kg_drv
+        .assert_state(&[], &[], None, None, true, false)
+        .unwrap();
+    assert_eq!(unk_lock["passed"], false);
+    assert_eq!(unk_lock["lock_known"], false);
+
+    // 6. MCP upfront validation rejects empty predicates, change+stable_frame conflict, and blank scalar assert text
+    let mut sess = McpSession::default();
+    let _ = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        None,
+        None,
+        5.0,
+    );
+    let empty_assert = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "phontrol_assert", "arguments": {}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(empty_assert["error"]["code"], -32602);
+    let conflict_wait = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "phontrol_wait", "arguments": {"pkg": "com.a.b", "not_pkg": "com.a.b"}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(conflict_wait["error"]["code"], -32602);
+    let conflict_frame_wait = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "phontrol_wait", "arguments": {"change": true, "stable_frame": true}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(conflict_frame_wait["error"]["code"], -32602);
+    let blank_scalar_assert = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "phontrol_assert", "arguments": {"text": "   "}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(blank_scalar_assert["error"]["code"], -32602);
 }

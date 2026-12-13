@@ -73,6 +73,8 @@ pub struct ScreenMeta {
     pub focus_window: String,
     pub awake: bool,
     pub locked: bool,
+    #[serde(default)]
+    pub lock_known: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -496,9 +498,14 @@ pub trait AdbClient {
 
         let awake = power_out.contains("mWakefulness=Awake")
             || power_out.contains("Display Power: state=ON");
+        let lock_known = win_out.contains("isKeyguardShowing=")
+            || win_out.contains("mDreamingLockscreen=")
+            || win_out.contains("mShowingLockscreen=")
+            || win_out.contains("isStatusBarKeyguard=");
         let locked = win_out.contains("isKeyguardShowing=true")
             || win_out.contains("mDreamingLockscreen=true")
-            || win_out.contains("mShowingLockscreen=true");
+            || win_out.contains("mShowingLockscreen=true")
+            || win_out.contains("isStatusBarKeyguard=true");
 
         let focus_re = FOCUS_RE.get_or_init(|| {
             Regex::new(r"mCurrentFocus=Window\{[^\s]+\s+\w+\s+([^\}\s]+)").unwrap()
@@ -545,6 +552,7 @@ pub trait AdbClient {
             focus_window,
             awake,
             locked,
+            lock_known,
         })
     }
 

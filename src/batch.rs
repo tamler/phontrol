@@ -23,11 +23,13 @@ const ALLOWED_ACTIONS: &[&str] = &[
     "swipe",
     "drag",
     "scroll",
+    "scroll_to",
     "type",
     "key",
     "open",
     "share",
     "wait",
+    "assert",
     "sleep",
     "screen",
     "shot",
@@ -42,7 +44,7 @@ const ALLOWED_ACTIONS: &[&str] = &[
 fn require_str<'a>(idx: usize, step: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
     let action = step.get("action").and_then(Value::as_str).unwrap_or("?");
     match step.get(key).and_then(Value::as_str) {
-        Some(s) if !s.is_empty() => Ok(s),
+        Some(s) if !s.trim().is_empty() => Ok(s),
         _ => Err(PhontrolError::validation(
             "invalid_batch_step",
             format!("Step {idx} ({action}) requires non-empty string {key:?}."),
@@ -172,6 +174,110 @@ fn validate_step(idx: usize, action: &str, step: &Map<String, Value>) -> Result<
                 return Err(PhontrolError::validation(
                     "invalid_batch_step",
                     format!("Step {idx}: ms must be int in 10..=600000."),
+                ));
+            }
+        }
+        "scroll_to" => {
+            require_str(idx, step, "query")?;
+            check_bools(idx, step, &["exact", "ocr", "tap"])?;
+            if let Some(v) = step.get("direction") {
+                let d = v.as_str().unwrap_or("");
+                if !matches!(d, "up" | "down" | "left" | "right") {
+                    return Err(PhontrolError::validation(
+                        "invalid_batch_step",
+                        format!("Step {idx} (scroll_to): invalid direction {d:?}."),
+                    ));
+                }
+            }
+            if let Some(v) = step.get("max_scrolls")
+                && get_strict_i64(v)
+                    .map(|n| !(0..=30).contains(&n))
+                    .unwrap_or(true)
+            {
+                return Err(PhontrolError::validation(
+                    "invalid_batch_step",
+                    format!("Step {idx} (scroll_to): max_scrolls must be int in 0..=30."),
+                ));
+            }
+            if let Some(v) = step.get("distance")
+                && get_finite_f64(v)
+                    .map(|d| !(0.1..=0.9).contains(&d))
+                    .unwrap_or(true)
+            {
+                return Err(PhontrolError::validation(
+                    "invalid_batch_step",
+                    format!("Step {idx} (scroll_to): distance must be in 0.1..=0.9."),
+                ));
+            }
+        }
+        "assert" => {
+            check_bools(idx, step, &["unlocked", "ocr"])?;
+            let check_str_list = |key: &str| -> Result<usize> {
+                match step.get(key) {
+                    None | Some(Value::Null) => Ok(0),
+                    Some(Value::String(s)) if !s.trim().is_empty() => Ok(1),
+                    Some(Value::Array(arr)) => {
+                        if arr.len() > 20 {
+                            return Err(PhontrolError::validation(
+                                "invalid_batch_step",
+                                format!("Step {idx} (assert): {key:?} max 20 items."),
+                            ));
+                        }
+                        for item in arr {
+                            if item.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                                return Err(PhontrolError::validation(
+                                    "invalid_batch_step",
+                                    format!(
+                                        "Step {idx} (assert): {key:?} entries must be non-empty strings."
+                                    ),
+                                ));
+                            }
+                        }
+                        Ok(arr.len())
+                    }
+                    _ => Err(PhontrolError::validation(
+                        "invalid_batch_step",
+                        format!(
+                            "Step {idx} (assert): {key:?} must be a non-empty string or string array."
+                        ),
+                    )),
+                }
+            };
+            let t_cnt = check_str_list("text")?;
+            let g_cnt = check_str_list("gone")?;
+            for pk in ["pkg", "not_pkg"] {
+                if let Some(v) = step.get(pk)
+                    && !v.is_null()
+                {
+                    let p = v.as_str().ok_or_else(|| {
+                        PhontrolError::validation(
+                            "invalid_batch_step",
+                            format!("Step {idx} (assert): {pk:?} must be string."),
+                        )
+                    })?;
+                    validate_package_name(p)?;
+                }
+            }
+            if let (Some(p), Some(np)) = (
+                step.get("pkg").and_then(Value::as_str),
+                step.get("not_pkg").and_then(Value::as_str),
+            ) && p == np
+            {
+                return Err(PhontrolError::validation(
+                    "invalid_batch_step",
+                    format!("Step {idx} (assert): 'pkg' and 'not_pkg' cannot be identical."),
+                ));
+            }
+            let unlocked = step
+                .get("unlocked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_pkg = step.get("pkg").and_then(Value::as_str).is_some()
+                || step.get("not_pkg").and_then(Value::as_str).is_some();
+            if t_cnt == 0 && g_cnt == 0 && !has_pkg && !unlocked {
+                return Err(PhontrolError::validation(
+                    "invalid_batch_step",
+                    format!("Step {idx} (assert) requires at least one predicate."),
                 ));
             }
         }
@@ -326,7 +432,7 @@ fn validate_step(idx: usize, action: &str, step: &Map<String, Value>) -> Result<
                     format!("Step {idx} (wait): cannot combine 'change' and 'stable_frame'."),
                 ));
             }
-            for sk in ["text", "gone", "pkg", "crop"] {
+            for sk in ["text", "gone", "pkg", "not_pkg", "crop"] {
                 if let Some(v) = step.get(sk)
                     && !v.is_null()
                     && v.as_str().map(str::is_empty).unwrap_or(true)
@@ -337,20 +443,62 @@ fn validate_step(idx: usize, action: &str, step: &Map<String, Value>) -> Result<
                     ));
                 }
             }
+            let any_text_len = match step.get("any_text") {
+                None | Some(Value::Null) => 0,
+                Some(Value::Array(arr)) => {
+                    if arr.len() > 20 {
+                        return Err(PhontrolError::validation(
+                            "invalid_batch_step",
+                            format!("Step {idx} (wait): 'any_text' max 20 entries."),
+                        ));
+                    }
+                    for item in arr {
+                        if item.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                            return Err(PhontrolError::validation(
+                                "invalid_batch_step",
+                                format!(
+                                    "Step {idx} (wait): 'any_text' entries must be non-empty strings."
+                                ),
+                            ));
+                        }
+                    }
+                    arr.len()
+                }
+                _ => {
+                    return Err(PhontrolError::validation(
+                        "invalid_batch_step",
+                        format!("Step {idx} (wait): 'any_text' must be an array of strings."),
+                    ));
+                }
+            };
             if let Some(c) = step.get("crop").and_then(Value::as_str) {
                 parse_crop_rect(c, 100_000, 100_000)?;
             }
             if let Some(p) = step.get("pkg").and_then(Value::as_str) {
                 validate_package_name(p)?;
             }
-            let has_pred = ["text", "gone", "pkg"].iter().any(|k| {
+            if let Some(np) = step.get("not_pkg").and_then(Value::as_str) {
+                validate_package_name(np)?;
+            }
+            if let (Some(p), Some(np)) = (
+                step.get("pkg").and_then(Value::as_str),
+                step.get("not_pkg").and_then(Value::as_str),
+            ) && p == np
+            {
+                return Err(PhontrolError::validation(
+                    "invalid_batch_step",
+                    format!("Step {idx} (wait): 'pkg' and 'not_pkg' cannot be identical."),
+                ));
+            }
+            let has_pred = ["text", "gone", "pkg", "not_pkg"].iter().any(|k| {
                 step.get(*k)
                     .and_then(Value::as_str)
                     .map(|s| !s.is_empty())
                     .unwrap_or(false)
-            }) || ["settle", "stable_frame", "change"]
-                .iter()
-                .any(|k| step.get(*k).and_then(Value::as_bool).unwrap_or(false));
+            }) || any_text_len > 0
+                || ["settle", "stable_frame", "change"]
+                    .iter()
+                    .any(|k| step.get(*k).and_then(Value::as_bool).unwrap_or(false));
             if !has_pred {
                 return Err(PhontrolError::validation(
                     "invalid_batch_step",
@@ -758,25 +906,87 @@ fn dispatch_step(driver: &PhoneDriver<'_>, step: &Map<String, Value>) -> Result<
             6.0,
             15.0,
         ),
-        "wait" => driver.wait_for(
-            step.get("text").and_then(Value::as_str),
-            step.get("gone").and_then(Value::as_str),
-            step.get("pkg").and_then(Value::as_str),
-            step.get("settle").and_then(Value::as_bool).unwrap_or(false),
-            step.get("stable_frame")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            step.get("change").and_then(Value::as_bool).unwrap_or(false),
-            step.get("crop").and_then(Value::as_str),
+        "scroll_to" => driver.scroll_to(
+            step["query"].as_str().unwrap(),
+            step.get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("down"),
+            step.get("max_scrolls").and_then(Value::as_u64).unwrap_or(6) as usize,
+            step.get("distance").and_then(Value::as_f64).unwrap_or(0.6),
+            step.get("exact").and_then(Value::as_bool).unwrap_or(false),
             step.get("ocr").and_then(Value::as_bool).unwrap_or(false),
-            step.get("allow_blank")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            step.get("samples").and_then(Value::as_u64).unwrap_or(3) as usize,
-            step.get("threshold").and_then(Value::as_f64).unwrap_or(1.5),
-            step.get("interval").and_then(Value::as_f64).unwrap_or(0.3),
-            step.get("timeout").and_then(Value::as_f64).unwrap_or(30.0),
+            step.get("tap").and_then(Value::as_bool).unwrap_or(false),
         ),
+        "assert" => {
+            let extract_list = |key: &str| -> Vec<String> {
+                match step.get(key) {
+                    Some(Value::String(s)) => vec![s.clone()],
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            };
+            let texts = extract_list("text");
+            let gones = extract_list("gone");
+            let res = driver.assert_state(
+                &texts,
+                &gones,
+                step.get("pkg").and_then(Value::as_str),
+                step.get("not_pkg").and_then(Value::as_str),
+                step.get("unlocked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                step.get("ocr").and_then(Value::as_bool).unwrap_or(false),
+            )?;
+            if res["passed"].as_bool() != Some(true) {
+                let reasons: Vec<&str> = res["failed_checks"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                return Err(PhontrolError::validation(
+                    "assertion_failed",
+                    format!("Assertion failed: {}", reasons.join("; ")),
+                )
+                .with_data(res));
+            }
+            Ok(res)
+        }
+        "wait" => {
+            let any_text: Vec<String> = step
+                .get("any_text")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            driver.wait_for_extended(
+                step.get("text").and_then(Value::as_str),
+                &any_text,
+                step.get("gone").and_then(Value::as_str),
+                step.get("pkg").and_then(Value::as_str),
+                step.get("not_pkg").and_then(Value::as_str),
+                step.get("settle").and_then(Value::as_bool).unwrap_or(false),
+                step.get("stable_frame")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                step.get("change").and_then(Value::as_bool).unwrap_or(false),
+                step.get("crop").and_then(Value::as_str),
+                step.get("ocr").and_then(Value::as_bool).unwrap_or(false),
+                step.get("allow_blank")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                step.get("samples").and_then(Value::as_u64).unwrap_or(3) as usize,
+                step.get("threshold").and_then(Value::as_f64).unwrap_or(1.5),
+                step.get("interval").and_then(Value::as_f64).unwrap_or(0.3),
+                step.get("timeout").and_then(Value::as_f64).unwrap_or(30.0),
+            )
+        }
         "sleep" => {
             let secs = step["seconds"].as_f64().unwrap_or(0.0);
             thread::sleep(Duration::from_secs_f64(secs));
@@ -927,12 +1137,16 @@ pub fn execute_batch(
                 if first_exit_code == 0 {
                     first_exit_code = err.exit_code;
                 }
-                results.push(json!({
+                let mut entry = json!({
                     "index": idx,
                     "action": action,
                     "ok": false,
                     "error": { "code": err.code, "message": err.message },
-                }));
+                });
+                if let Some(d) = err.data {
+                    entry["data"] = d;
+                }
+                results.push(entry);
                 if !continue_on_error {
                     break;
                 }

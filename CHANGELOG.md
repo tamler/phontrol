@@ -2,6 +2,15 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.8.0] - 2026-12-13
+
+### Added — Universal Navigation, Search & Assert Primitives
+- **`phontrol scroll-to <query>`:** 1-turn scroll-until-found (`--direction down|up|left|right`, `--max-scrolls 6`, `--exact`, `--ocr`, `--tap`, `--after`) with early `end_of_list` / `app_changed` detection, live pre-tap re-verification + disabled/OCR-overlap guards, zero `refs.json` mutation on misses/rejections, and preserved action receipts if macro recording fails after a tap.
+- **`phontrol assert`:** 1-call deterministic state verification (`--text`, `--gone`, `--pkg`, `--not-pkg`, `--unlocked`, `--ocr`) matching full un-truncated password-redacted labels + visible hints, requiring affirmative keyguard markers for `--unlocked` and non-empty text evidence for `--gone`, exiting `2` (`assertion_failed`) on failure, and recording only passing assertions under the device lock.
+- **`phontrol find-text <query>`:** Zero-mutation targeted screen query (`--exact`, `--ocr`, `--ocr-fallback`, `--max-matches 50`) returning live `[epoch.n]` refs, coordinates, `total_matches`, and `truncated` without dumping the full UI tree or touching `refs.json` on misses.
+- **`phontrol wait --any-text` & `--not-pkg`:** Repeatable `--any-text` matches the first outcome to appear (returning `matched_text`), `--not-pkg` waits for splash/handoff transitions, OCR waits recompute remaining deadlines before each blocking call, and post-capture window checks prevent mixing package A with text from B.
+- **Batch & MCP Parity:** Added `scroll_to` and `assert` (plus `any_text` / `not_pkg` on `wait`) to `batch` / `macro` with structured error `data` preserved; expanded opt-in `phontrol mcp` to 25 tools (`phontrol_scroll_to`, `phontrol_find_text`, `phontrol_assert`, plus `stable_frame` & `samples` on `phontrol_wait`) preserving structured error codes & `data`.
+
 ## [0.7.0] - 2026-12-12
 
 ### Added — Agent Context & Turn-Saver Release
