@@ -2,6 +2,11 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.9.2] - 2026-12-13
+
+### Added
+- **`phontrol sms list --include-mms` (SMS + MMS + mirrored Google Messages RCS):** Optionally queries `content://mms/*`, `content://mms/part` (`ct='text/plain'`), and `content://mms/addr` (with per-message `content://mms/<id>/addr` fallback for older Android builds) to merge MMS and Google Messages' mirrored RCS text messages (`protocol: "rcs" | "mms" | "sms"`) with normalized millisecond timestamps, `PduHeaders` sender/recipient selection, and `--from` filtering. Added matching `include_mms` boolean parameter to `phontrol_sms_list` in `phontrol mcp` and clarified SMS vs. RCS (`digest`/`notifications`) in CLI help, `README.md`, and `SKILL.md`.
+
 ## [0.9.1] - 2026-12-13
 
 ### Fixed

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::adb::{AdbClient, RealAdb, validate_package_name};
 use crate::browser::{DEFAULT_CHROME_SOCKET, browser_eval, browser_extract, browser_open};
-use crate::comms::{contacts_list, sms_list};
+use crate::comms::{contacts_list, sms_list_with_options};
 use crate::devices::{list_devices_report_parallel, resolve_device_with_aliases};
 use crate::digest::{DigestOptions, parse_pkg_filters, run_digest, validate_digest_options};
 use crate::doctor::run_doctor_with_state_dir;
@@ -250,14 +250,15 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "phontrol_sms_list",
-            "description": "Read SMS inbox/sent messages directly via Android content provider (zero screen capture).",
+            "description": "Read SMS inbox/sent messages directly via Android content provider (zero screen capture); set include_mms=true to also merge MMS and mirrored Google Messages RCS text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "box": { "type": "string", "enum": ["inbox", "sent", "all"], "default": "inbox" },
                     "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 200 },
-                    "from": { "type": "string" }
+                    "from": { "type": "string" },
+                    "include_mms": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -784,7 +785,8 @@ fn dispatch_mcp_tool(
             }
             let limit = opt_usize_range(obj, "limit", 1, 200)?.unwrap_or(20);
             let from = opt_str(obj, "from")?.map(ToString::to_string);
-            Ok(json!({ "box": box_name, "limit": limit, "from": from }))
+            let include_mms = opt_bool(obj, "include_mms", false)?;
+            Ok(json!({ "box": box_name, "limit": limit, "from": from, "include_mms": include_mms }))
         })(),
         "phontrol_contacts" => (|| -> std::result::Result<_, String> {
             let query = opt_str(obj, "query")?.map(ToString::to_string);
@@ -1165,12 +1167,13 @@ fn dispatch_mcp_tool(
             v["min_digits"].as_u64().unwrap() as usize,
             v["max_digits"].as_u64().unwrap() as usize,
         ),
-        "phontrol_sms_list" => sms_list(
+        "phontrol_sms_list" => sms_list_with_options(
             &adb,
             &dev.serial,
             v["box"].as_str().unwrap(),
             v["limit"].as_u64().unwrap() as usize,
             v["from"].as_str(),
+            v["include_mms"].as_bool().unwrap_or(false),
         ),
         "phontrol_contacts" => contacts_list(
             &adb,

@@ -3847,3 +3847,136 @@ fn test_v090_codex_security_and_edge_regressions() {
         "file_not_found"
     );
 }
+
+#[test]
+fn test_v092_sms_list_include_mms_and_rcs_merge() {
+    use phontrol::comms::sms_list_with_options;
+    use phontrol::mcp::{McpSession, handle_mcp_request};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let fail_bulk_addr = Rc::new(RefCell::new(false));
+    let fail_bulk_addr_c = fail_bulk_addr.clone();
+
+    let adb = MockAdb::new().with_hook(move |args| {
+        let joined = args.join(" ");
+        if joined.contains("am get-current-user") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "0\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("content://sms/inbox") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "Row: 0 _id=10, address=+15550001111, date=1700000100000, type=1, read=1, body=Legacy SMS hello\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("content://mms/inbox") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: concat!(
+                    "Row: 0 _id=1, date=1700000200, msg_box=1, read=0, ct_t=text/plain, sub=NULL\n",
+                    "Row: 1 _id=2, date=1700000050, msg_box=1, read=1, ct_t=application/vnd.wap.multipart.related, sub=Photo caption\n",
+                )
+                .into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("content://mms/part") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "Row: 0 mid=1, ct=text/plain, text=RCS message with, comma=ok\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("content://mms/addr") {
+            if *fail_bulk_addr_c.borrow() {
+                return Some(Ok(CmdOutput {
+                    returncode: 0,
+                    stdout: "Error while accessing provider:mms\njava.lang.IllegalArgumentException: Unknown URI\n".into(),
+                    stderr: String::new(),
+                }));
+            }
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: concat!(
+                    "Row: 0 msg_id=1, type=130, address=insert-address-token\n",
+                    "Row: 1 msg_id=1, type=137, address=+15559998888\n",
+                    "Row: 2 msg_id=1, type=151, address=+15550009999\n",
+                    "Row: 3 msg_id=2, type=137, address=+15557776666\n",
+                )
+                .into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("content://mms/1/addr") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "Row: 0 type=137, address=+15559998888\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        if joined.contains("content://mms/2/addr") {
+            return Some(Ok(CmdOutput {
+                returncode: 0,
+                stdout: "Row: 0 type=137, address=+15557776666\n".into(),
+                stderr: String::new(),
+            }));
+        }
+        None
+    });
+
+    // Default (include_mms=false) returns SMS only
+    let sms_only = sms_list_with_options(&adb, "SER1", "inbox", 20, None, false).unwrap();
+    assert_eq!(sms_only["include_mms"], false);
+    assert_eq!(sms_only["count"], 1);
+    assert_eq!(sms_only["messages"][0]["protocol"], "sms");
+
+    // include_mms=true merges SMS + RCS + MMS sorted by date_ms DESC (with seconds -> ms conversion)
+    let merged = sms_list_with_options(&adb, "SER1", "inbox", 20, None, true).unwrap();
+    assert_eq!(merged["include_mms"], true);
+    assert_eq!(merged["count"], 3);
+    assert_eq!(merged["messages"][0]["protocol"], "rcs");
+    assert_eq!(merged["messages"][0]["id"], 1);
+    assert_eq!(merged["messages"][0]["address"], "+15559998888");
+    assert_eq!(merged["messages"][0]["date_ms"], 1700000200000i64);
+    assert_eq!(merged["messages"][0]["body"], "RCS message with, comma=ok");
+    assert_eq!(merged["messages"][1]["protocol"], "sms");
+    assert_eq!(merged["messages"][1]["id"], 10);
+    assert_eq!(merged["messages"][2]["protocol"], "mms");
+    assert_eq!(merged["messages"][2]["body"], "Photo caption");
+
+    // --from filter works across merged SMS/MMS/RCS
+    let filtered = sms_list_with_options(&adb, "SER1", "inbox", 20, Some("9998888"), true).unwrap();
+    assert_eq!(filtered["count"], 1);
+    assert_eq!(filtered["messages"][0]["protocol"], "rcs");
+
+    // Fallback to per-message content://mms/<id>/addr when bulk content://mms/addr fails
+    *fail_bulk_addr.borrow_mut() = true;
+    let fallback = sms_list_with_options(&adb, "SER1", "inbox", 20, None, true).unwrap();
+    assert_eq!(fallback["count"], 3);
+    assert_eq!(fallback["messages"][0]["address"], "+15559998888");
+    assert_eq!(fallback["messages"][2]["address"], "+15557776666");
+
+    // MCP phontrol_sms_list validates include_mms strictly
+    let mut sess = McpSession::default();
+    let _ = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        None,
+        None,
+        5.0,
+    );
+    let bad = handle_mcp_request(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "phontrol_sms_list", "arguments": {"include_mms": "yes"}}}),
+        None,
+        None,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(bad["error"]["code"], -32602);
+}

@@ -66,7 +66,7 @@ Use `phontrol` to operate dedicated Android phones from the shell. It has no int
   - Record & replay flows: `phontrol macro start ./flow.json` → actions → `phontrol macro stop` → `phontrol macro run ./flow.json`.
   - Run across multiple attached phones in parallel: `phontrol fleet status`, `phontrol fleet macro ./flow.json`, `phontrol fleet exec -- shot ./shots/{serial}.png`.
 - **Direct calls, SMS, contacts & messaging (zero screen capture):**
-  - Read directly: `phontrol call status`, `phontrol sms list --box inbox --limit 20`, `phontrol contacts search "Alex"`.
+  - Read directly: `phontrol call status`, `phontrol sms list --box inbox --limit 20` (pass `--include-mms` to include MMS and mirrored Google Messages RCS text; `digest`/`notifications` catches live RCS everywhere), `phontrol contacts search "Alex"`.
   - Safe drafts/prefills: `phontrol call dial +15551234567`, `phontrol sms draft +15551234567 "Hi"`, `phontrol msg whatsapp +15551234567 "Hi"`, `phontrol msg telegram @user "Hi"`.
   - Confirmed live outbound actions (only when explicitly requested): `phontrol call place +15551234567 --confirm`, `phontrol sms send +15551234567 "Hi" --confirm`.
 - **Real mobile Chrome CDP & dev tunnels (zero screenshots/OCR):**

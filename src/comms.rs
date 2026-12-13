@@ -370,12 +370,260 @@ pub fn call_end(adb: &dyn AdbClient, serial: &str) -> Result<Value> {
     }))
 }
 
+fn normalize_mms_date_ms(raw_date: Option<i64>) -> Option<i64> {
+    raw_date.map(|d| {
+        if d > 0 && d < 100_000_000_000 {
+            d.saturating_mul(1000)
+        } else {
+            d
+        }
+    })
+}
+
+fn pick_mms_address(entries: &[(String, String)], msg_type: &str) -> String {
+    let valid: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(t, a)| (t.as_str(), a.trim()))
+        .filter(|(_, a)| !a.is_empty() && !a.eq_ignore_ascii_case("insert-address-token"))
+        .collect();
+    if valid.is_empty() {
+        return String::new();
+    }
+    if msg_type == "received" {
+        if let Some((_, addr)) = valid.iter().find(|(t, _)| *t == "137") {
+            return (*addr).to_string();
+        }
+        if let Some((_, addr)) = valid.iter().find(|(t, _)| *t == "151") {
+            return (*addr).to_string();
+        }
+        return valid[0].1.to_string();
+    }
+    let mut tos: Vec<&str> = Vec::new();
+    for (t, addr) in &valid {
+        if *t == "151" && !tos.contains(addr) {
+            tos.push(addr);
+        }
+    }
+    if !tos.is_empty() {
+        return tos.join(", ");
+    }
+    if let Some((_, addr)) = valid.iter().find(|(t, _)| *t == "137") {
+        return (*addr).to_string();
+    }
+    valid[0].1.to_string()
+}
+
+fn fetch_mms_messages(
+    adb: &dyn AdbClient,
+    serial: &str,
+    user_id: u32,
+    box_name: &str,
+    limit: usize,
+    filter_low: Option<&str>,
+) -> Result<Vec<Value>> {
+    let mms_uri = match box_name {
+        "inbox" => "content://mms/inbox",
+        "sent" => "content://mms/sent",
+        "all" => "content://mms",
+        other => {
+            return Err(PhontrolError::validation(
+                "invalid_sms_box",
+                format!("Invalid SMS box {other:?}; expected inbox, sent, or all."),
+            ));
+        }
+    };
+    let cols = ["_id", "date", "msg_box", "read", "ct_t", "sub"];
+    let proj = cols.join(":");
+    let out = adb.shell_raw(
+        serial,
+        &format!(
+            "content query --user {user_id} --uri {mms_uri} --projection {proj} --sort {}",
+            quote_shell_arg("date DESC")
+        ),
+        12.0,
+        false,
+    )?;
+    check_content_query_result(&out, mms_uri)?;
+
+    // Cap candidate scan to 200 (the max supported limit) when filtering by sender, or `limit` otherwise.
+    let candidate_cap = if filter_low.is_some_and(|f| !f.is_empty()) {
+        200usize
+    } else {
+        limit
+    };
+    let mut candidates = Vec::new();
+    let mut ids = Vec::new();
+    for row in parse_content_query_rows(&out.stdout, &cols) {
+        let Some(id) = row.get("_id").and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
+        if id <= 0 {
+            continue;
+        }
+        ids.push(id);
+        candidates.push((id, row));
+        if candidates.len() >= candidate_cap {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Fetch text/plain bodies in bounded chunks of 50 numeric IDs.
+    let mut bodies: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let part_cols = ["mid", "ct", "text"];
+    let part_proj = part_cols.join(":");
+    for chunk in ids.chunks(50) {
+        let id_csv = chunk
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let where_clause = format!("ct='text/plain' AND mid IN ({id_csv})");
+        let p_out = adb.shell_raw(
+            serial,
+            &format!(
+                "content query --user {user_id} --uri content://mms/part --projection {part_proj} --where {}",
+                quote_shell_arg(&where_clause)
+            ),
+            12.0,
+            false,
+        )?;
+        if check_content_query_result(&p_out, "content://mms/part").is_ok() {
+            for prow in parse_content_query_rows(&p_out.stdout, &part_cols) {
+                let Some(mid) = prow.get("mid").and_then(|s| s.parse::<i64>().ok()) else {
+                    continue;
+                };
+                if let Some(txt) = prow.get("text")
+                    && !txt.is_empty()
+                {
+                    bodies.entry(mid).or_default().push(txt.clone());
+                }
+            }
+        }
+    }
+
+    // Fetch addresses in bulk via content://mms/addr, falling back per-message if unsupported.
+    let mut addrs: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
+    let addr_cols = ["msg_id", "type", "address"];
+    let addr_proj = addr_cols.join(":");
+    let mut bulk_addr_ok = true;
+    for chunk in ids.chunks(50) {
+        let id_csv = chunk
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let where_clause = format!("msg_id IN ({id_csv})");
+        let a_out = adb.shell_raw(
+            serial,
+            &format!(
+                "content query --user {user_id} --uri content://mms/addr --projection {addr_proj} --where {}",
+                quote_shell_arg(&where_clause)
+            ),
+            12.0,
+            false,
+        )?;
+        if check_content_query_result(&a_out, "content://mms/addr").is_ok() {
+            for arow in parse_content_query_rows(&a_out.stdout, &addr_cols) {
+                let Some(mid) = arow.get("msg_id").and_then(|s| s.parse::<i64>().ok()) else {
+                    continue;
+                };
+                let t = arow.get("type").cloned().unwrap_or_default();
+                let a = arow.get("address").cloned().unwrap_or_default();
+                addrs.entry(mid).or_default().push((t, a));
+            }
+        } else {
+            bulk_addr_ok = false;
+            break;
+        }
+    }
+    if !bulk_addr_ok {
+        let per_cols = ["type", "address"];
+        let per_proj = per_cols.join(":");
+        for &id in &ids {
+            let uri = format!("content://mms/{id}/addr");
+            if let Ok(a_out) = adb.shell_raw(
+                serial,
+                &format!("content query --user {user_id} --uri {uri} --projection {per_proj}"),
+                8.0,
+                false,
+            ) && check_content_query_result(&a_out, &uri).is_ok()
+            {
+                for arow in parse_content_query_rows(&a_out.stdout, &per_cols) {
+                    let t = arow.get("type").cloned().unwrap_or_default();
+                    let a = arow.get("address").cloned().unwrap_or_default();
+                    addrs.entry(id).or_default().push((t, a));
+                }
+            }
+        }
+    }
+
+    let mut messages = Vec::new();
+    for (id, row) in candidates {
+        let msg_type = match row.get("msg_box").map(String::as_str) {
+            Some("1") => "received",
+            Some("2") => "sent",
+            Some("3") => "draft",
+            Some("4") => "outbox",
+            _ => "other",
+        };
+        let addr = addrs
+            .get(&id)
+            .map(|e| pick_mms_address(e, msg_type))
+            .unwrap_or_default();
+        if let Some(f) = filter_low
+            && !f.is_empty()
+            && !addr.to_lowercase().contains(f)
+        {
+            continue;
+        }
+        let body = bodies
+            .get(&id)
+            .filter(|parts| !parts.is_empty())
+            .map(|parts| parts.join("\n"))
+            .or_else(|| row.get("sub").filter(|s| !s.is_empty()).cloned())
+            .unwrap_or_default();
+        let ct_t = row.get("ct_t").map(String::as_str).unwrap_or("");
+        let protocol = if ct_t.eq_ignore_ascii_case("text/plain") {
+            "rcs"
+        } else {
+            "mms"
+        };
+        messages.push(json!({
+            "id": id,
+            "protocol": protocol,
+            "address": addr,
+            "date_ms": normalize_mms_date_ms(row.get("date").and_then(|s| s.parse::<i64>().ok())),
+            "type": msg_type,
+            "read": row.get("read").map(String::as_str) == Some("1"),
+            "body": body,
+        }));
+        if messages.len() >= limit {
+            break;
+        }
+    }
+    Ok(messages)
+}
+
 pub fn sms_list(
     adb: &dyn AdbClient,
     serial: &str,
     box_name: &str,
     limit: usize,
     from_filter: Option<&str>,
+) -> Result<Value> {
+    sms_list_with_options(adb, serial, box_name, limit, from_filter, false)
+}
+
+pub fn sms_list_with_options(
+    adb: &dyn AdbClient,
+    serial: &str,
+    box_name: &str,
+    limit: usize,
+    from_filter: Option<&str>,
+    include_mms: bool,
 ) -> Result<Value> {
     let uri = match box_name {
         "inbox" => "content://sms/inbox",
@@ -426,6 +674,7 @@ pub fn sms_list(
         };
         messages.push(json!({
             "id": row.get("_id").and_then(|s| s.parse::<i64>().ok()),
+            "protocol": "sms",
             "address": addr,
             "date_ms": row.get("date").and_then(|s| s.parse::<i64>().ok()),
             "type": msg_type,
@@ -437,9 +686,28 @@ pub fn sms_list(
         }
     }
 
+    if include_mms {
+        let mms_msgs =
+            fetch_mms_messages(adb, serial, user_id, box_name, limit, filter_low.as_deref())?;
+        messages.extend(mms_msgs);
+        messages.sort_by(|a, b| {
+            let da = a["date_ms"].as_i64().unwrap_or(0);
+            let db = b["date_ms"].as_i64().unwrap_or(0);
+            let ia = a["id"].as_i64().unwrap_or(0);
+            let ib = b["id"].as_i64().unwrap_or(0);
+            let pa = a["protocol"].as_str().unwrap_or("");
+            let pb = b["protocol"].as_str().unwrap_or("");
+            db.cmp(&da)
+                .then_with(|| ib.cmp(&ia))
+                .then_with(|| pa.cmp(pb))
+        });
+        messages.truncate(limit);
+    }
+
     Ok(json!({
         "box": box_name,
         "user_id": user_id,
+        "include_mms": include_mms,
         "count": messages.len(),
         "messages": messages,
     }))

@@ -12,7 +12,7 @@ use crate::browser::{
 };
 use crate::comms::{
     call_answer, call_dial, call_end, call_place, call_status, contacts_list, msg_open_app,
-    sms_draft, sms_list, sms_send,
+    sms_draft, sms_list_with_options, sms_send,
 };
 use crate::conditions::{battery_reset, battery_set, battery_status, net_set, net_status};
 use crate::dashcam::{DashcamConfig, run_dashcam};
@@ -995,6 +995,7 @@ pub enum CallCmd {
 #[derive(Subcommand, Debug)]
 pub enum SmsCmd {
     /// Read SMS messages directly from Android's SMS provider (zero screen capture).
+    /// Pass --include-mms to merge MMS and mirrored Google Messages RCS text; use `digest` or `notifications` for live RCS across all Android versions.
     List {
         #[arg(long = "box", default_value = "inbox", value_parser = ["inbox", "sent", "all"])]
         box_name: String,
@@ -1002,6 +1003,9 @@ pub enum SmsCmd {
         limit: usize,
         #[arg(long = "from")]
         from_filter: Option<String>,
+        /// Also query content://mms (+ text/plain parts & addresses) to include MMS and mirrored Google Messages RCS text.
+        #[arg(long = "include-mms")]
+        include_mms: bool,
     },
     /// Open the SMS composer prefilled with recipient and body (does not send).
     Draft { number: String, body: String },
@@ -3969,14 +3973,29 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 box_name,
                 limit,
                 from_filter,
+                include_mms,
             } => {
                 let (adb, dev, _) = make_driver(cli, 10.0)?;
-                let res = sms_list(&adb, &dev.serial, box_name, *limit, from_filter.as_deref())?;
+                let res = sms_list_with_options(
+                    &adb,
+                    &dev.serial,
+                    box_name,
+                    *limit,
+                    from_filter.as_deref(),
+                    *include_mms,
+                )?;
                 let lines: Vec<String> = res["messages"]
                     .as_array()
                     .map(|arr| {
                         arr.iter()
                             .map(|m| {
+                                let proto = m["protocol"].as_str().unwrap_or("sms");
+                                let kind = m["type"].as_str().unwrap_or("");
+                                let tag = if proto == "sms" {
+                                    kind.to_string()
+                                } else {
+                                    format!("{kind}, {proto}")
+                                };
                                 format!(
                                     "[{}] {} ({}): {}",
                                     m["id"],
@@ -3984,7 +4003,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                                         m["address"].as_str().unwrap_or(""),
                                         false
                                     ),
-                                    m["type"].as_str().unwrap_or(""),
+                                    tag,
                                     sanitize_terminal_text(m["body"].as_str().unwrap_or(""), false)
                                 )
                             })
@@ -3992,7 +4011,13 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     })
                     .unwrap_or_default();
                 let text = if lines.is_empty() {
-                    format!("(no SMS messages in {box_name})")
+                    if *include_mms {
+                        format!("(no SMS/MMS/RCS messages in {box_name})")
+                    } else {
+                        format!(
+                            "(no SMS messages in {box_name}; pass --include-mms for MMS/RCS or use `phontrol digest`)"
+                        )
+                    }
                 } else {
                     lines.join("\n")
                 };

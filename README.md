@@ -181,9 +181,9 @@ phontrol fill --field "Username=alice" --field "Bio=Building in Rust" --submit "
 
 ### Direct Calls, SMS, Contacts & Mobile Chrome Data Gathering
 ```bash
-# Read SMS inbox, search contacts, and check call state with zero screenshots
+# Read SMS inbox (add --include-mms for MMS and mirrored Google Messages RCS text), search contacts, and check call state with zero screenshots
 phontrol call status
-phontrol sms list --box inbox --limit 10
+phontrol sms list --box inbox --limit 10 --include-mms
 phontrol contacts search "Alex"
 
 # Safe prefilled drafts (use --confirm only when explicitly placing a live call or tapping Send)
@@ -269,11 +269,11 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.9.1` (Rust) |
+| Surface | Status in `v0.9.2` (Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 (`arm64-v8a`) over USB-C** | Native TCP `doctor`, `digest --peek`, `screen -i`, `call status`, `sms list`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery` verified live; mutating, CDP WebSocket, digest pagination, `scroll-to`, `find-text`, `assert`, `devices --details`, `alias` & security flows covered by 21 Rust test suites |
+| **Android 11 & Android 15 (`arm64-v8a`) over USB-C** | Live-verified `doctor`, `devices --details`, `sms list --include-mms` (SMS + mirrored RCS), `digest --peek`, `screen -i`, `call status`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery`; mutating, CDP WebSocket, digest pagination, `scroll-to`, `find-text`, `assert`, `alias` & security flows covered by 22 Rust test suites |
 | **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
 
 *Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
@@ -309,7 +309,7 @@ Global options (before subcommand): `-s/--serial <serial_or_alias>`, `--json`, `
 | `dashcam <out_dir> [--pkg P] [--buffer-secs 30] [--duration 60] [--fps 2] [--stop-on-crash]` | Rolling in-memory frame + Java/native crash ring buffer (+ optional `ffmpeg` MP4) |
 | `fleet <status\|macro\|exec> [--serials s1,s2]` | Parallel multi-phone status, macro replay, and command fan-out (`{serial}` output templates) |
 | `call <status\|dial\|place --confirm\|answer\|end>` | Direct telephony state, dialer prefill, confirmed calling (MMI-safe), and answer/end |
-| `sms <list\|draft\|send --confirm>` | Direct active-user SMS read (`content://sms/*`), composer draft, and verified Send |
+| `sms <list [--include-mms]\|draft\|send --confirm>` | Direct active-user SMS read (`content://sms/*`, plus optional `--include-mms` for MMS & mirrored Google Messages RCS text; use `digest`/`notifications` for live RCS everywhere), composer draft, and verified Send |
 | `contacts <list\|search QUERY>` | Direct active-user contact listing & search (`content://com.android.contacts/data/phones`) |
 | `msg <whatsapp\|telegram> <target> [text]` | Open prefilled WhatsApp (E.164) or Telegram (`tg://resolve`) chats pinned to the app |
 | `browser <open\|tabs\|text\|html\|eval\|cdp>` | Direct real mobile Chrome control & DOM/JS extraction over ADB CDP + loopback CDP bridge |
