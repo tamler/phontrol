@@ -2,6 +2,22 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.10.0] - 2026-12-15
+
+### Added — Pure-Rust iPhone, iOS Simulator & Windows Support
+- **Pure-Rust iOS 27+ CoreDevice Backend (`src/ios/`, default `ios` feature, optional `--no-default-features` Android-only build):**
+  - Built on pure-Rust `jkcoxson/idevice` (`ring`/`rustls` + `jktcp` userspace IPv6 tunnel, zero Go, zero Xcode required on iOS 27+, works on macOS, Linux, and Windows).
+  - Pure-Rust **`remoteAXService`** DTX/NSKeyedArchiver client (`src/ios/rax.rs`) walking live iOS 27+ accessibility trees into `phontrol`'s `[epoch.n]` ref engine, `--diff`, `-i`, `find-text`, `scroll-to`, and `assert`.
+  - CoreDevice **Universal HID** touch/long-press/swipe using 24 MHz mach-tick timestamps, Indigo hardware buttons, lazy display media stream with 30s idle auto-stop, and `localOnly` pasteboard typing (`sourceMetadata`) that never overwrites host Mac/iPad Universal Clipboard.
+  - In-binary cross-platform warm session daemon (`phontrol __ios-daemon`, loopback TCP + 256-bit random bearer token in `0600` state file, auto-exits after 5m idle).
+- **iOS 17.4–26 WebDriverAgent & macOS iOS Simulator Support (`src/ios/wda.rs`, `src/ios/sim.rs`, `src/ios/driver.rs`):**
+  - Automatic USB WDA fallback (`idevice::services::wda`) + XCUIElement XML parser (UIKit points -> pixel scaling, `SecureTextField` `"••••"` redaction, scroll-view clipping).
+  - Native macOS iOS Simulator support (`--platform ios-sim` via `xcrun simctl` + optional WDA + Apple Vision `--ocr-auto`).
+- **Unified Multi-Platform CLI, Aliases, Doctor & MCP (`src/devices.rs`, `src/doctor.rs`, `src/cli.rs`, `src/mcp.rs`):**
+  - `phontrol devices --details`, `alias set|list|remove`, `doctor`, and `mcp` seamlessly discover and route Android, physical iPhones, and booted iOS Simulators; added global `--platform <android|ios|ios-sim>` (`PHONTROL_PLATFORM`) and clean `unsupported_on_ios` errors for Android-only OS commands.
+- **Windows First-Class Support (`src/adb.rs`, `src/u2.rs`, `install.ps1`, `.github/workflows/`):**
+  - Added `adb.exe` / `curl.exe` support, SHA-256 verified `install.ps1` PowerShell installer, and `windows-latest` (`x86_64-pc-windows-msvc`) CI + GitHub Release zip/checksum builds.
+
 ## [0.9.2] - 2026-12-13
 
 ### Added

@@ -1,10 +1,15 @@
 Phontrol
 Copyright 2026 Phontrol Contributors
 
-This product includes design concepts inspired by DIYgod/pinky
-(https://github.com/DIYgod/pinky), licensed under the Apache License, Version 2.0,
-including its compact `[ref] role "label" @x,y` screen representation, monotonic
-reference identity table, and `+`/`-`/`~` screen diff format.
+This product includes design concepts and iOS protocol notes inspired by
+DIYgod/pinky (https://github.com/DIYgod/pinky), licensed under the Apache
+License, Version 2.0, including its compact `[ref] role "label" @x,y` screen
+representation, monotonic reference identity table, `+`/`-`/`~` screen diff
+format, and CoreDevice `remoteAXService` / 24 MHz mach-tick HID / `localOnly`
+pasteboard findings.
+
+The pure-Rust iOS backend depends on jkcoxson/idevice
+(https://github.com/jkcoxson/idevice), licensed under the MIT License.
 
 The optional `phontrol setup` command downloads and SHA-256-verifies the prebuilt
 `u2.apk` Android helper from openatx/uiautomator2

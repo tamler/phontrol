@@ -16,8 +16,11 @@ use crate::comms::{
 };
 use crate::conditions::{battery_reset, battery_set, battery_status, net_set, net_status};
 use crate::dashcam::{DashcamConfig, run_dashcam};
+#[cfg(feature = "ios")]
+use crate::devices::{TargetDevice, resolve_target_device};
 use crate::devices::{
-    alias_list, alias_remove, alias_set, list_devices_report_parallel, resolve_device_with_aliases,
+    alias_list_multi, alias_remove, alias_set_multi, list_all_devices_report,
+    resolve_device_with_aliases,
 };
 use crate::diagnostics::{fetch_package_logs, fetch_vitals};
 use crate::digest::{
@@ -31,6 +34,7 @@ use crate::fleet::{
     resolve_fleet_serials_with_aliases, run_fleet_exec, run_fleet_macro, run_fleet_status,
 };
 use crate::intents::share_content;
+use crate::ios::DevicePlatform;
 use crate::macro_rec::{macro_record_step, macro_run, macro_start, macro_status, macro_stop};
 use crate::mcp::run_mcp_stdio;
 use crate::media::{
@@ -45,18 +49,24 @@ use crate::skill::{BUNDLED_SKILL_MD, install_skill};
 use crate::state::{DeviceStateStore, resolve_state_dir};
 use crate::u2::setup_device_helper;
 use crate::vision::parse_scales;
+#[cfg(feature = "ios")]
+use crate::watch::inspect_pixel_in_image;
 use crate::watch::{WatchSpec, diff_screenshots, inspect_pixel, run_watch};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "phontrol",
     version,
-    about = "Unattended, context-efficient Android phone control CLI for AI agents."
+    about = "Unattended, context-efficient Android & iOS phone control CLI for AI agents."
 )]
 pub struct Cli {
-    /// Target Android device serial (or PHONTROL_SERIAL).
+    /// Target device serial, iOS UDID, or local alias (or PHONTROL_SERIAL).
     #[arg(short = 's', long = "serial", global = true)]
     pub serial: Option<String>,
+
+    /// Filter device platform: android, ios, or ios-sim (or PHONTROL_PLATFORM).
+    #[arg(long = "platform", global = true, value_parser = ["android", "ios", "ios-sim"])]
+    pub platform: Option<String>,
 
     /// Emit machine-readable JSON envelopes.
     #[arg(long = "json", global = true)]
@@ -487,6 +497,12 @@ pub enum Commands {
     Shell {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+    /// Internal warm iOS CoreDevice session daemon (auto-spawned on demand).
+    #[command(name = "__ios-daemon", hide = true)]
+    IosDaemon {
+        #[arg(long)]
+        udid: String,
     },
 }
 
@@ -1394,6 +1410,7 @@ fn command_label(cmd: &Commands) -> &'static str {
         },
         Commands::Mcp => "mcp",
         Commands::Shell { .. } => "shell",
+        Commands::IosDaemon { .. } => "ios.daemon",
     }
 }
 
@@ -1474,15 +1491,625 @@ pub fn maybe_attach_after(
     Ok(())
 }
 
+#[cfg(feature = "ios")]
+fn dispatch_ios_command(cli: &Cli, drv: &crate::ios::driver::IosDriver) -> Result<i32> {
+    let as_json = cli.as_json;
+    let lock_to = cli.lock_timeout;
+    let ser = drv.serial();
+    let plat = drv.info.platform.as_str();
+
+    match &cli.command {
+        Commands::Status => {
+            let res = drv.status()?;
+            let d = &res["display"];
+            let text = format!(
+                "device={} [{}] {}x{} app={} locked={}",
+                ser,
+                plat,
+                d["width"],
+                d["height"],
+                d["app_pkg"].as_str().unwrap_or(""),
+                d["locked"]
+            );
+            emit_ok(as_json, "status", res, &text, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Screen(args) => {
+            let _g = drv.store.lock(lock_to)?;
+            let ocr_mode = if args.ocr {
+                "on"
+            } else if args.ocr_auto {
+                "auto"
+            } else {
+                "off"
+            };
+            let max_el = if args.all {
+                None
+            } else {
+                Some(args.max_elements)
+            };
+            let res =
+                drv.capture_screen(args.diff, &args.session, ocr_mode, max_el, args.interactive)?;
+            if let Some(ref sp) = args.shot {
+                let _ = drv.shot(sp, 1280, 80, false, false, false, 200, None);
+            }
+            let text = res["rendered"].as_str().unwrap_or("").to_string();
+            emit_ok(as_json, "screen", res, &text, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Tap {
+            target,
+            long_ms,
+            double,
+            after,
+            after_ms,
+            session,
+            ..
+        } => {
+            validate_after_ms(*after, *after_ms)?;
+            let _g = drv.store.lock(lock_to)?;
+            let mut res = drv.tap(target, *long_ms, *double)?;
+            let mut msg = format!("tapped {target} on {plat}");
+            if *after {
+                if *after_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(*after_ms));
+                }
+                if let Ok(diff) = drv.capture_screen(true, session, "off", Some(120), false) {
+                    if let Some(r) = diff["rendered"].as_str() {
+                        msg.push('\n');
+                        msg.push_str(r);
+                    }
+                    res["action_completed"] = json!(true);
+                    res["after"] = diff;
+                }
+            }
+            emit_ok(as_json, "tap", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Hold {
+            target,
+            duration_ms,
+            after,
+            after_ms,
+            session,
+            ..
+        } => {
+            validate_after_ms(*after, *after_ms)?;
+            let _g = drv.store.lock(lock_to)?;
+            let mut res = drv.tap(target, Some(*duration_ms), false)?;
+            let mut msg = format!("held {target} for {duration_ms}ms on {plat}");
+            if *after {
+                if *after_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(*after_ms));
+                }
+                if let Ok(diff) = drv.capture_screen(true, session, "off", Some(120), false) {
+                    if let Some(r) = diff["rendered"].as_str() {
+                        msg.push('\n');
+                        msg.push_str(r);
+                    }
+                    res["action_completed"] = json!(true);
+                    res["after"] = diff;
+                }
+            }
+            emit_ok(as_json, "hold", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::TapText(a) => {
+            validate_after_ms(a.after, a.after_ms)?;
+            let _g = drv.store.lock(lock_to)?;
+            let ocr_mode = if a.ocr {
+                "on"
+            } else if a.ocr_fallback {
+                "auto"
+            } else {
+                "off"
+            };
+            let mut res =
+                drv.tap_text(&a.query, a.exact, ocr_mode, a.index, a.long_ms, a.double)?;
+            let mut msg = format!("tapped text {:?} on {plat}", a.query);
+            if a.after {
+                if a.after_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(a.after_ms));
+                }
+                if let Ok(diff) = drv.capture_screen(true, &a.session, "off", Some(120), false) {
+                    if let Some(r) = diff["rendered"].as_str() {
+                        msg.push('\n');
+                        msg.push_str(r);
+                    }
+                    res["action_completed"] = json!(true);
+                    res["after"] = diff;
+                }
+            }
+            emit_ok(as_json, "tap-text", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::FindText {
+            query,
+            exact,
+            ocr,
+            ocr_fallback,
+            max_matches,
+        } => {
+            let ocr_mode = if *ocr {
+                "on"
+            } else if *ocr_fallback {
+                "auto"
+            } else {
+                "off"
+            };
+            let res = drv.find_text(query, *exact, ocr_mode, *max_matches)?;
+            let text = format!(
+                "found {} match(es) for {:?}",
+                res["count"].as_u64().unwrap_or(0),
+                query
+            );
+            emit_ok(as_json, "find-text", res, &text, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::ScrollTo(a) => {
+            validate_after_ms(a.after, a.after_ms)?;
+            let _g = drv.store.lock(lock_to)?;
+            let mut res = drv.scroll_to(
+                &a.query,
+                &a.direction,
+                a.max_scrolls,
+                a.distance,
+                a.exact,
+                a.ocr,
+                a.tap,
+            )?;
+            let mut msg = format!(
+                "found {:?} after {} scroll(s) (tapped={})",
+                a.query, res["scrolls"], res["tapped"]
+            );
+            if a.after && a.tap {
+                if a.after_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(a.after_ms));
+                }
+                if let Ok(diff) = drv.capture_screen(true, &a.session, "off", Some(120), false) {
+                    if let Some(r) = diff["rendered"].as_str() {
+                        msg.push('\n');
+                        msg.push_str(r);
+                    }
+                    res["action_completed"] = json!(true);
+                    res["after"] = diff;
+                }
+            }
+            emit_ok(as_json, "scroll-to", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Assert(a) => {
+            let res = drv.assert_state(
+                &a.text,
+                &a.gone,
+                a.pkg.as_deref(),
+                a.not_pkg.as_deref(),
+                a.unlocked,
+                a.ocr,
+            )?;
+            emit_ok(as_json, "assert", res, "assertion passed", Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Type {
+            text,
+            ref_str,
+            clear,
+            enter,
+            after,
+            after_ms,
+            session,
+            ..
+        } => {
+            validate_after_ms(*after, *after_ms)?;
+            let _g = drv.store.lock(lock_to)?;
+            let mut res = drv.type_text(text, ref_str.as_deref(), *clear, *enter)?;
+            let mut msg = format!(
+                "typed {} chars ({})",
+                res["typed"],
+                res["method"].as_str().unwrap_or("ios")
+            );
+            if *after {
+                if *after_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(*after_ms));
+                }
+                if let Ok(diff) = drv.capture_screen(true, session, "off", Some(120), false) {
+                    if let Some(r) = diff["rendered"].as_str() {
+                        msg.push('\n');
+                        msg.push_str(r);
+                    }
+                    res["action_completed"] = json!(true);
+                    res["after"] = diff;
+                }
+            }
+            emit_ok(as_json, "type", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Swipe {
+            start,
+            end,
+            duration_ms,
+            after,
+            after_ms,
+            session,
+        } => {
+            validate_after_ms(*after, *after_ms)?;
+            let (x1, y1) = crate::driver::parse_coord(start)?;
+            let (x2, y2) = crate::driver::parse_coord(end)?;
+            let _g = drv.store.lock(lock_to)?;
+            let mut res = drv.swipe_raw(x1, y1, x2, y2, *duration_ms)?;
+            let mut msg = format!("swiped {x1},{y1} -> {x2},{y2} ({duration_ms}ms)");
+            if *after {
+                if *after_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(*after_ms));
+                }
+                if let Ok(diff) = drv.capture_screen(true, session, "off", Some(120), false) {
+                    if let Some(r) = diff["rendered"].as_str() {
+                        msg.push('\n');
+                        msg.push_str(r);
+                    }
+                    res["action_completed"] = json!(true);
+                    res["after"] = diff;
+                }
+            }
+            emit_ok(as_json, "swipe", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Scroll {
+            direction,
+            distance,
+            after,
+            after_ms,
+            session,
+            ..
+        } => {
+            validate_after_ms(*after, *after_ms)?;
+            let _g = drv.store.lock(lock_to)?;
+            let mut res = drv.scroll(direction, *distance)?;
+            let mut msg = format!("scrolled {direction}");
+            if *after {
+                if *after_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(*after_ms));
+                }
+                if let Ok(diff) = drv.capture_screen(true, session, "off", Some(120), false) {
+                    if let Some(r) = diff["rendered"].as_str() {
+                        msg.push('\n');
+                        msg.push_str(r);
+                    }
+                    res["action_completed"] = json!(true);
+                    res["after"] = diff;
+                }
+            }
+            emit_ok(as_json, "scroll", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Key {
+            key_name,
+            after,
+            after_ms,
+            session,
+        } => {
+            validate_after_ms(*after, *after_ms)?;
+            let _g = drv.store.lock(lock_to)?;
+            let mut res = drv.key(key_name)?;
+            let mut msg = format!("pressed key {key_name}");
+            if *after {
+                if *after_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(*after_ms));
+                }
+                if let Ok(diff) = drv.capture_screen(true, session, "off", Some(120), false) {
+                    if let Some(r) = diff["rendered"].as_str() {
+                        msg.push('\n');
+                        msg.push_str(r);
+                    }
+                    res["action_completed"] = json!(true);
+                    res["after"] = diff;
+                }
+            }
+            emit_ok(as_json, "key", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Wait(a) => {
+            let res = drv.wait_for(
+                a.text.as_deref(),
+                &a.any_text,
+                a.gone.as_deref(),
+                a.pkg.as_deref(),
+                a.not_pkg.as_deref(),
+                a.change,
+                a.stable_frame,
+                a.ocr,
+                a.timeout,
+                a.interval,
+            )?;
+            emit_ok(as_json, "wait", res, "wait condition satisfied", Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Shot(a) => {
+            let res = drv.shot(
+                &a.out_path,
+                a.max_dim,
+                a.quality,
+                a.raw,
+                a.annotate,
+                a.grid,
+                a.grid_step,
+                a.crop.as_deref(),
+            )?;
+            let msg = format!(
+                "saved {} ({}x{})",
+                a.out_path.display(),
+                res["width"],
+                res["height"]
+            );
+            emit_ok(as_json, "shot", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::FindImage {
+            template_path,
+            threshold,
+            crop,
+            scales,
+            tap,
+            ..
+        } => {
+            let sc = parse_scales(scales)?;
+            let res = drv.find_image(template_path, *threshold, crop.as_deref(), &sc, *tap)?;
+            let msg = if res["found"].as_bool() == Some(true) {
+                format!(
+                    "matched @{},{} score={:.3}",
+                    res["x"],
+                    res["y"],
+                    res["score"].as_f64().unwrap_or(0.0)
+                )
+            } else {
+                "template not found".to_string()
+            };
+            emit_ok(as_json, "find-image", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Pixel {
+            coord,
+            radius,
+            expect,
+            tolerance,
+        } => {
+            let img = drv.capture_image()?;
+            let res = inspect_pixel_in_image(&img, coord, *radius, expect.as_deref(), *tolerance)?;
+            let msg = format!(
+                "pixel {},{} = {} rgb({})",
+                res["x"],
+                res["y"],
+                res["hex"].as_str().unwrap_or(""),
+                res["rgb"]
+            );
+            let matched = res["matched"].as_bool().unwrap_or(true);
+            emit_ok(as_json, "pixel", res, &msg, Some(ser));
+            Ok(if matched { EXIT_OK } else { EXIT_ERROR })
+        }
+        Commands::App { sub } => match sub {
+            AppCmd::List { third_party } => {
+                let apps = drv.app_list(*third_party)?;
+                let text = apps.join("\n");
+                emit_ok(
+                    as_json,
+                    "app.list",
+                    json!({ "count": apps.len(), "apps": apps }),
+                    &text,
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Launch { package } => {
+                let _g = drv.store.lock(lock_to)?;
+                let res = drv.app_launch(package)?;
+                emit_ok(
+                    as_json,
+                    "app.launch",
+                    res,
+                    &format!("launched {package}"),
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Stop { package } => {
+                let _g = drv.store.lock(lock_to)?;
+                let res = drv.app_stop(package)?;
+                emit_ok(
+                    as_json,
+                    "app.stop",
+                    res,
+                    &format!("stopped {package}"),
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Install { apk_path, .. } => {
+                let _g = drv.store.lock(lock_to)?;
+                let res = drv.app_install(apk_path)?;
+                emit_ok(
+                    as_json,
+                    "app.install",
+                    res,
+                    &format!("installed {}", apk_path.display()),
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Uninstall { package } => {
+                let _g = drv.store.lock(lock_to)?;
+                let res = drv.app_uninstall(package)?;
+                emit_ok(
+                    as_json,
+                    "app.uninstall",
+                    res,
+                    &format!("uninstalled {package}"),
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Current => {
+                let st = drv.status()?;
+                let cur = st["display"]["app_pkg"].as_str().unwrap_or("").to_string();
+                emit_ok(
+                    as_json,
+                    "app.current",
+                    json!({ "app_pkg": cur }),
+                    &cur,
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+            AppCmd::Clear { .. } => Err(PhontrolError::device(
+                "unsupported_on_ios",
+                "Clearing app storage directly is not exposed on stock iOS.",
+            )),
+        },
+        Commands::Open { uri, pkg, .. } => {
+            let _g = drv.store.lock(lock_to)?;
+            let res = drv.open_uri(uri, pkg.as_deref())?;
+            emit_ok(as_json, "open", res, &format!("opened {uri}"), Some(ser));
+            Ok(EXIT_OK)
+        }
+        Commands::Clipboard { sub } => match sub {
+            ClipboardCmd::Get => {
+                let txt = drv.clipboard_get()?;
+                emit_ok(
+                    as_json,
+                    "clipboard.get",
+                    json!({ "text": txt }),
+                    &sanitize_terminal_text(&txt, true),
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+            ClipboardCmd::Set { text } => {
+                let _g = drv.store.lock(lock_to)?;
+                drv.clipboard_set(text)?;
+                emit_ok(
+                    as_json,
+                    "clipboard.set",
+                    json!({ "len": text.chars().count() }),
+                    "clipboard updated",
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+        },
+        Commands::Battery { sub } => match sub {
+            BatteryCmd::Status => {
+                let res = drv.battery()?;
+                let text = format!(
+                    "battery level={}% charging={}",
+                    res["level"], res["charging"]
+                );
+                emit_ok(as_json, "battery.status", res, &text, Some(ser));
+                Ok(EXIT_OK)
+            }
+            _ => Err(PhontrolError::device(
+                "unsupported_on_ios",
+                "Simulated battery overrides (`battery set/reset`) are Android-only.",
+            )),
+        },
+        Commands::Push { local_path, .. } => {
+            let _g = drv.store.lock(lock_to)?;
+            let res = drv.push_media(local_path)?;
+            emit_ok(
+                as_json,
+                "push",
+                res,
+                &format!("pushed {}", local_path.display()),
+                Some(ser),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::State { sub } => match sub {
+            StateCmd::Reset => {
+                let _g = drv.store.lock(lock_to)?;
+                let ep = drv.store.bump_epoch()?;
+                emit_ok(
+                    as_json,
+                    "state.reset",
+                    json!({ "epoch": ep }),
+                    &format!("reset state epoch={ep}"),
+                    Some(ser),
+                );
+                Ok(EXIT_OK)
+            }
+        },
+        _ => Err(PhontrolError::device(
+            "unsupported_on_ios",
+            format!(
+                "Command `{}` is Android-only (iOS does not expose this OS provider). Use `screen`, `tap`, `tap-text`, `find-text`, `scroll-to`, `assert`, `type`, `swipe`, `scroll`, `key`, `wait`, `shot`, `find-image`, `pixel`, `app`, `open`, `clipboard`, or `battery`.",
+                command_label(&cli.command)
+            ),
+        )),
+    }
+}
+
 fn dispatch(cli: &Cli) -> Result<i32> {
     let as_json = cli.as_json;
     let lock_to = cli.lock_timeout;
+    let platform_filter = cli.platform.as_deref().and_then(DevicePlatform::parse);
+
+    // Handle internal warm iOS daemon before any routing.
+    if let Commands::IosDaemon { udid } = &cli.command {
+        #[cfg(feature = "ios")]
+        {
+            let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+            crate::ios::daemon::run_ios_daemon(udid, &state_dir)?;
+            return Ok(EXIT_OK);
+        }
+        #[cfg(not(feature = "ios"))]
+        {
+            let _ = udid;
+            return Err(PhontrolError::device(
+                "ios_disabled",
+                "iOS support was disabled at compile time.",
+            ));
+        }
+    }
+
+    // For device-targeted commands, transparently route physical iPhones & booted Simulators
+    // to IosDriver while preserving 100% of existing Android paths untouched.
+    #[cfg(feature = "ios")]
+    {
+        let is_host_command = matches!(
+            cli.command,
+            Commands::Devices { .. }
+                | Commands::Alias { .. }
+                | Commands::Doctor { .. }
+                | Commands::Skill { .. }
+                | Commands::Ocr { .. }
+                | Commands::DiffShot { .. }
+                | Commands::Fleet { .. }
+                | Commands::Mcp
+                | Commands::IosDaemon { .. }
+                | Commands::Macro {
+                    sub: MacroCmd::Run { dry_run: true, .. }
+                }
+        );
+        if !is_host_command {
+            let state_dir = resolve_state_dir(cli.state_dir.as_deref());
+            match resolve_target_device(cli.serial.as_deref(), platform_filter, &state_dir, 8.0) {
+                Ok(TargetDevice::Ios(ios_drv)) => return dispatch_ios_command(cli, &ios_drv),
+                Ok(TargetDevice::Android(_)) => {}
+                Err(e)
+                    if matches!(
+                        platform_filter,
+                        Some(DevicePlatform::Ios | DevicePlatform::IosSim)
+                    ) || e.code == "device_ambiguous" =>
+                {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+        }
+    }
 
     match &cli.command {
         Commands::Devices { details } => {
-            let adb = RealAdb::new()?;
             let state_dir = resolve_state_dir(cli.state_dir.as_deref());
-            let res = list_devices_report_parallel(&adb, &state_dir, *details, 10.0)?;
+            let res = list_all_devices_report(&state_dir, *details, 10.0, platform_filter)?;
             let lines: Vec<String> = res["devices"]
                 .as_array()
                 .map(|arr| {
@@ -1492,6 +2119,11 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                                 sanitize_terminal_text(d["serial"].as_str().unwrap_or(""), false);
                             let st =
                                 sanitize_terminal_text(d["state"].as_str().unwrap_or(""), false);
+                            let plat = sanitize_terminal_text(
+                                d["platform"].as_str().unwrap_or("android"),
+                                false,
+                            );
+                            let plat_tag = format!(" [{plat}]");
                             let alias_str = d["aliases"]
                                 .as_array()
                                 .map(|a| {
@@ -1514,6 +2146,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                             if *details && st == "device" {
                                 let hw = d["hardware_serial"]
                                     .as_str()
+                                    .filter(|s| *s != d["serial"].as_str().unwrap_or(""))
                                     .map(|s| format!(" hw={}", sanitize_terminal_text(s, false)))
                                     .unwrap_or_default();
                                 let ver = d["android_version"]
@@ -1521,6 +2154,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                                     .filter(|s| !s.is_empty())
                                     .map(|s| {
                                         format!(" android={}", sanitize_terminal_text(s, false))
+                                    })
+                                    .or_else(|| {
+                                        d["os_version"]
+                                            .as_str()
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| {
+                                                format!(" ios={}", sanitize_terminal_text(s, false))
+                                            })
                                     })
                                     .unwrap_or_default();
                                 let bat = d["battery_pct"]
@@ -1535,9 +2176,11 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                                     .as_str()
                                     .map(|ip| format!(" wifi={ip}"))
                                     .unwrap_or_default();
-                                format!("{ser}\t{st}{alias_str}{model_str}{hw}{ver}{bat}{wifi}{ts}")
+                                format!(
+                                    "{ser}\t{st}{plat_tag}{alias_str}{model_str}{hw}{ver}{bat}{wifi}{ts}"
+                                )
                             } else {
-                                format!("{ser}\t{st}{alias_str}{model_str}")
+                                format!("{ser}\t{st}{plat_tag}{alias_str}{model_str}")
                             }
                         })
                         .collect()
@@ -1559,8 +2202,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     serial,
                     allow_offline,
                 } => {
-                    let adb = RealAdb::new()?;
-                    let res = alias_set(&adb, &state_dir, name, serial, *allow_offline, lock_to)?;
+                    let res = alias_set_multi(&state_dir, name, serial, *allow_offline, lock_to)?;
                     let safe_name = sanitize_terminal_text(name, false);
                     let safe_serial = sanitize_terminal_text(serial, false);
                     let hw_note = res["hardware_serial"]
@@ -1578,8 +2220,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     Ok(EXIT_OK)
                 }
                 AliasCmd::List => {
-                    let adb = RealAdb::new()?;
-                    let res = alias_list(&adb, &state_dir)?;
+                    let res = alias_list_multi(&state_dir)?;
                     let lines: Vec<String> = res["aliases"]
                         .as_array()
                         .map(|arr| {
@@ -4388,5 +5029,6 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 Ok(proc.returncode)
             }
         }
+        Commands::IosDaemon { .. } => unreachable!(),
     }
 }

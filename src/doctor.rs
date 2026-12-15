@@ -6,6 +6,8 @@ use crate::adb::{
     AdbClient, RealAdb, classify_host_security, find_adb_binary, resolve_adb_endpoint,
 };
 use crate::devices::resolve_device_with_aliases;
+use crate::ios::DevicePlatform;
+use crate::ios::discovery::list_all_ios_devices;
 use crate::ocr::probe_ocr_backend;
 use crate::state::resolve_state_dir;
 use crate::u2::{U2_IME_ID, u2_ping};
@@ -276,6 +278,56 @@ pub fn run_doctor_with_state_dir(serial_flag: Option<&str>, state_dir: &Path) ->
         }
     }
 
+    let (mux_ok, sim_ok, ios_devs) = list_all_ios_devices(false, 4.0);
+    let phys_ios: Vec<_> = ios_devs
+        .iter()
+        .filter(|d| d.platform == DevicePlatform::Ios)
+        .collect();
+    let sim_ios: Vec<_> = ios_devs
+        .iter()
+        .filter(|d| d.platform == DevicePlatform::IosSim)
+        .collect();
+    let has_ios_online = !ios_devs.is_empty();
+    if mux_ok {
+        let detail = if phys_ios.is_empty() {
+            "usbmuxd ready (0 physical iPhones connected)".to_string()
+        } else {
+            let names: Vec<String> = phys_ios
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{} ({} iOS {} [{}])",
+                        d.udid, d.model, d.os_version, d.backend_hint
+                    )
+                })
+                .collect();
+            format!("{} iOS device(s): {}", phys_ios.len(), names.join(", "))
+        };
+        add("ios_usbmuxd", "pass", detail);
+    } else if cfg!(feature = "ios") {
+        add(
+            "ios_usbmuxd",
+            "warn",
+            "usbmuxd not reachable (install usbmuxd on Linux or Apple Devices/iTunes on Windows for iPhone support)".to_string(),
+        );
+    }
+    if sim_ok {
+        let detail = if sim_ios.is_empty() {
+            "Xcode simctl ready (0 booted iOS Simulators)".to_string()
+        } else {
+            let names: Vec<String> = sim_ios
+                .iter()
+                .map(|d| format!("{} ({} iOS {})", d.udid, d.name, d.os_version))
+                .collect();
+            format!(
+                "{} booted Simulator(s): {}",
+                sim_ios.len(),
+                names.join(", ")
+            )
+        };
+        add("ios_simulator", "pass", detail);
+    }
+
     let (backend, ocr_ok, ocr_detail) = probe_ocr_backend();
     add(
         "ocr",
@@ -291,6 +343,15 @@ pub fn run_doctor_with_state_dir(serial_flag: Option<&str>, state_dir: &Path) ->
             "warn",
             "ffprobe not on PATH (optional; built-in MP4 validator active)".to_string(),
         );
+    }
+
+    if has_ios_online {
+        // An iOS-only host shouldn't fail doctor just because Android ADB has 0 devices or isn't installed.
+        for c in &mut checks {
+            if matches!(c["name"].as_str(), Some("adb" | "devices")) && c["status"] == "fail" {
+                c["status"] = json!("warn");
+            }
+        }
     }
 
     let fails = checks.iter().filter(|c| c["status"] == "fail").count();

@@ -11,9 +11,11 @@ use crate::adb::{
 };
 use crate::conditions::battery_status;
 use crate::errors::{PhontrolError, Result};
+use crate::ios::discovery::list_all_ios_devices;
+use crate::ios::{DevicePlatform, IosDeviceInfo};
 use crate::state::{
-    AliasEntry, load_aliases, lock_aliases, save_aliases, unix_secs_f64, validate_alias_name,
-    validate_target_serial,
+    AliasEntry, DeviceStateStore, load_aliases, lock_aliases, save_aliases, unix_secs_f64,
+    validate_alias_name, validate_target_serial,
 };
 
 fn classify_transport(serial: &str) -> &'static str {
@@ -682,5 +684,504 @@ pub fn list_devices_report_parallel(
         "details": true,
         "count": items.len(),
         "devices": items,
+    }))
+}
+
+pub enum TargetDevice {
+    Android(Box<(RealAdb, ResolvedDevice, DeviceStateStore)>),
+    #[cfg(feature = "ios")]
+    Ios(Box<crate::ios::driver::IosDriver>),
+}
+
+impl TargetDevice {
+    pub fn serial(&self) -> &str {
+        match self {
+            Self::Android(a) => &a.1.serial,
+            #[cfg(feature = "ios")]
+            Self::Ios(i) => i.serial(),
+        }
+    }
+
+    pub fn platform(&self) -> DevicePlatform {
+        match self {
+            Self::Android(_) => DevicePlatform::Android,
+            #[cfg(feature = "ios")]
+            Self::Ios(i) => i.info.platform,
+        }
+    }
+}
+
+fn ios_info_to_json(d: &IosDeviceInfo, details: bool, matched_aliases: &[String]) -> Value {
+    if details {
+        json!({
+            "serial": d.udid,
+            "platform": d.platform.as_str(),
+            "state": d.state,
+            "transport": d.transport,
+            "backend": d.backend_hint,
+            "hardware_serial": d.udid,
+            "device_key": d.device_key,
+            "name": d.name,
+            "model": d.model,
+            "manufacturer": "Apple",
+            "os_version": d.os_version,
+            "build_version": d.build_version,
+            "wifi_ip": d.wifi_ip,
+            "battery_pct": d.battery_pct,
+            "locked": d.locked,
+            "lock_known": d.lock_known,
+            "aliases": matched_aliases,
+        })
+    } else {
+        json!({
+            "serial": d.udid,
+            "platform": d.platform.as_str(),
+            "state": d.state,
+            "transport": d.transport,
+            "backend": d.backend_hint,
+            "name": d.name,
+            "model": d.model,
+            "os_version": d.os_version,
+            "aliases": matched_aliases,
+        })
+    }
+}
+
+/// Unified multi-platform device inventory (Android via ADB + physical iPhones via usbmuxd +
+/// booted macOS iOS Simulators). Never fails if ADB is missing when iOS devices exist.
+pub fn list_all_devices_report(
+    state_dir: &Path,
+    details: bool,
+    timeout_sec: f64,
+    platform_filter: Option<DevicePlatform>,
+) -> Result<Value> {
+    let aliases = load_aliases(state_dir)?;
+    let mut combined: Vec<Value> = Vec::new();
+    let mut adb_available = false;
+
+    if (platform_filter.is_none() || platform_filter == Some(DevicePlatform::Android))
+        && let Ok(adb) = RealAdb::new()
+        && let Ok(rep) = list_devices_report_parallel(&adb, state_dir, details, timeout_sec)
+    {
+        adb_available = true;
+        if let Some(arr) = rep["devices"].as_array() {
+            for item in arr {
+                let mut cloned = item.clone();
+                if let Some(m) = cloned.as_object_mut() {
+                    m.insert("platform".into(), json!("android"));
+                }
+                combined.push(cloned);
+            }
+        }
+    }
+
+    let mut usbmuxd_available = false;
+    let mut simctl_available = false;
+    if platform_filter != Some(DevicePlatform::Android) {
+        let (mux_ok, sim_ok, ios_devs) = list_all_ios_devices(details, timeout_sec.min(5.0));
+        usbmuxd_available = mux_ok;
+        simctl_available = sim_ok;
+        for d in ios_devs {
+            if let Some(pf) = platform_filter
+                && d.platform != pf
+            {
+                continue;
+            }
+            let matched: Vec<String> = aliases
+                .iter()
+                .filter(|(_, e)| {
+                    e.serial == d.udid
+                        || (!e.hardware_serial.is_empty() && e.hardware_serial == d.udid)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            combined.push(ios_info_to_json(&d, details, &matched));
+        }
+    }
+
+    Ok(json!({
+        "details": details,
+        "count": combined.len(),
+        "adb_available": adb_available,
+        "usbmuxd_available": usbmuxd_available,
+        "simctl_available": simctl_available,
+        "devices": combined,
+    }))
+}
+
+/// Unified multi-platform selector (`-s/--serial` > `PHONTROL_SERIAL`, `--platform` > `PHONTROL_PLATFORM`,
+/// and local aliases) routing transparently to Android, physical iOS, or iOS Simulator.
+pub fn resolve_target_device(
+    serial_flag: Option<&str>,
+    platform_flag: Option<DevicePlatform>,
+    state_dir: &Path,
+    timeout_sec: f64,
+) -> Result<TargetDevice> {
+    let selector = resolve_selector_string(serial_flag);
+    let eff_platform = platform_flag.or_else(|| {
+        std::env::var("PHONTROL_PLATFORM")
+            .ok()
+            .and_then(|s| DevicePlatform::parse(&s))
+    });
+    let aliases = load_aliases(state_dir)?;
+    let exact_serial_only = std::env::var("PHONTROL_EXACT_SERIAL")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+
+    // Gather Android candidates (if allowed by platform filter)
+    let adb_opt = if eff_platform.is_none() || eff_platform == Some(DevicePlatform::Android) {
+        RealAdb::new().ok()
+    } else {
+        None
+    };
+    let android_devs: Vec<AdbDeviceInfo> = adb_opt
+        .as_ref()
+        .and_then(|adb| adb.list_devices(timeout_sec.min(5.0)).ok())
+        .unwrap_or_default();
+    let android_online: Vec<&AdbDeviceInfo> = android_devs
+        .iter()
+        .filter(|d| d.state == "device")
+        .collect();
+
+    // Gather iOS / Simulator candidates (if allowed by platform filter)
+    let ios_devs: Vec<IosDeviceInfo> = if eff_platform != Some(DevicePlatform::Android) {
+        let (_, _, all) = list_all_ios_devices(false, timeout_sec.min(5.0));
+        all.into_iter()
+            .filter(|d| eff_platform.is_none() || Some(d.platform) == eff_platform)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if let Some(ref sel) = selector {
+        // 1. Direct match on an attached Android serial (wins over aliases)
+        if android_devs.iter().any(|d| d.serial == *sel) {
+            let adb = adb_opt.unwrap();
+            let dev = resolve_device_with_aliases_mode(
+                &adb,
+                Some(sel),
+                state_dir,
+                timeout_sec,
+                exact_serial_only,
+            )?;
+            let store = DeviceStateStore::new(state_dir.to_path_buf(), &dev.device_key)?;
+            return Ok(TargetDevice::Android(Box::new((adb, dev, store))));
+        }
+
+        // 2. Direct match on an iOS / Simulator UDID
+        #[cfg(feature = "ios")]
+        if let Some(ios_dev) = ios_devs.iter().find(|d| d.udid == *sel).cloned() {
+            let drv = crate::ios::driver::IosDriver::new(ios_dev, state_dir.to_path_buf())?;
+            return Ok(TargetDevice::Ios(Box::new(drv)));
+        }
+
+        // 3. Alias lookup (check iOS/Sim match first if entry points to an iOS UDID, else Android)
+        if !exact_serial_only && let Some(_entry) = aliases.get(sel) {
+            #[cfg(feature = "ios")]
+            if let Some(ios_dev) = ios_devs
+                .iter()
+                .find(|d| {
+                    d.udid == _entry.serial
+                        || (!_entry.hardware_serial.is_empty() && d.udid == _entry.hardware_serial)
+                })
+                .cloned()
+            {
+                let drv = crate::ios::driver::IosDriver::new(ios_dev, state_dir.to_path_buf())?;
+                return Ok(TargetDevice::Ios(Box::new(drv)));
+            }
+            if let Some(adb) = adb_opt {
+                let dev = resolve_device_with_aliases_mode(
+                    &adb,
+                    Some(sel),
+                    state_dir,
+                    timeout_sec,
+                    false,
+                )?;
+                let store = DeviceStateStore::new(state_dir.to_path_buf(), &dev.device_key)?;
+                return Ok(TargetDevice::Android(Box::new((adb, dev, store))));
+            }
+        }
+
+        let mut attached = Vec::new();
+        for d in &android_devs {
+            attached.push(format!("{} [android:{}]", d.serial, d.state));
+        }
+        for d in &ios_devs {
+            attached.push(format!("{} [{}:{}]", d.udid, d.platform.as_str(), d.name));
+        }
+        let detail = if attached.is_empty() {
+            "none".to_string()
+        } else {
+            attached.join(", ")
+        };
+        return Err(PhontrolError::device(
+            "device_unavailable",
+            format!("Requested device {sel:?} is not online. Attached devices: {detail}."),
+        ));
+    }
+
+    // No explicit selector: auto-pick if exactly 1 device is online across allowed platforms.
+    let total_online = android_online.len() + ios_devs.len();
+    if total_online == 0 {
+        return Err(PhontrolError::device(
+            "device_unavailable",
+            "No online Android or iOS devices found. Connect a phone via USB/Wi-Fi or boot an iOS Simulator.",
+        ));
+    }
+    if total_online > 1 {
+        let mut choices = Vec::new();
+        for d in &android_online {
+            let lbl = if !d.model.is_empty() {
+                &d.model
+            } else {
+                "Android"
+            };
+            choices.push(format!("{} [android: {lbl}]", d.serial));
+        }
+        for d in &ios_devs {
+            let lbl = if !d.name.is_empty() {
+                &d.name
+            } else {
+                &d.model
+            };
+            choices.push(format!("{} [{}: {lbl}]", d.udid, d.platform.as_str()));
+        }
+        return Err(PhontrolError::device(
+            "device_ambiguous",
+            format!(
+                "Multiple devices connected; pass -s/--serial, --platform, or set PHONTROL_SERIAL: {}",
+                choices.join(", ")
+            ),
+        ));
+    }
+
+    if android_online.len() == 1 {
+        let adb = adb_opt.unwrap();
+        let dev = adb.resolve_device(Some(&android_online[0].serial), timeout_sec)?;
+        let store = DeviceStateStore::new(state_dir.to_path_buf(), &dev.device_key)?;
+        return Ok(TargetDevice::Android(Box::new((adb, dev, store))));
+    }
+
+    #[cfg(feature = "ios")]
+    {
+        let ios_dev = ios_devs.into_iter().next().unwrap();
+        let drv = crate::ios::driver::IosDriver::new(ios_dev, state_dir.to_path_buf())?;
+        Ok(TargetDevice::Ios(Box::new(drv)))
+    }
+    #[cfg(not(feature = "ios"))]
+    Err(PhontrolError::device(
+        "ios_disabled",
+        "iOS support was disabled at compile time (`--no-default-features`). Rebuild with `--features ios`.",
+    ))
+}
+
+/// Multi-platform `alias set` supporting Android serials, physical iPhone UDIDs, and iOS Simulator UDIDs.
+pub fn alias_set_multi(
+    state_dir: &Path,
+    name: &str,
+    target_serial: &str,
+    allow_offline: bool,
+    lock_timeout: f64,
+) -> Result<Value> {
+    validate_alias_name(name)?;
+    validate_target_serial(target_serial)?;
+
+    // Check if target is an online physical iPhone or booted Simulator first.
+    let (_, _, ios_devs) = list_all_ios_devices(false, 5.0);
+    if let Some(ios_dev) = ios_devs.iter().find(|d| d.udid == target_serial) {
+        if ios_devs.iter().any(|d| d.udid == name) {
+            return Err(PhontrolError::validation(
+                "alias_conflicts_with_serial",
+                format!(
+                    "Alias {name:?} matches an attached iOS device UDID; pick a distinct name."
+                ),
+            ));
+        }
+        let _guard = lock_aliases(state_dir, lock_timeout)?;
+        let mut aliases = load_aliases(state_dir)?;
+        let entry = AliasEntry {
+            serial: ios_dev.udid.clone(),
+            hardware_serial: ios_dev.udid.clone(),
+            device_key: ios_dev.device_key.clone(),
+            updated_at: unix_secs_f64(),
+        };
+        aliases.insert(name.to_string(), entry.clone());
+        save_aliases(state_dir, &aliases)?;
+        return Ok(json!({
+            "alias": name,
+            "serial": entry.serial,
+            "hardware_serial": entry.hardware_serial,
+            "device_key": entry.device_key,
+            "platform": ios_dev.platform.as_str(),
+            "online": true,
+        }));
+    }
+
+    if let Ok(adb) = RealAdb::new() {
+        return alias_set(
+            &adb,
+            state_dir,
+            name,
+            target_serial,
+            allow_offline,
+            lock_timeout,
+        );
+    }
+
+    if !allow_offline {
+        return Err(PhontrolError::device(
+            "device_unavailable",
+            format!(
+                "Device {target_serial:?} is not online (pass --allow-offline to save anyway)."
+            ),
+        ));
+    }
+    let _guard = lock_aliases(state_dir, lock_timeout)?;
+    let mut aliases = load_aliases(state_dir)?;
+    let entry = AliasEntry {
+        serial: target_serial.to_string(),
+        hardware_serial: String::new(),
+        device_key: compute_device_key("", target_serial).0,
+        updated_at: unix_secs_f64(),
+    };
+    aliases.insert(name.to_string(), entry.clone());
+    save_aliases(state_dir, &aliases)?;
+    Ok(json!({
+        "alias": name,
+        "serial": entry.serial,
+        "hardware_serial": Value::Null,
+        "device_key": entry.device_key,
+        "online": false,
+    }))
+}
+
+/// Multi-platform `alias list` checking both Android (ADB) and iOS/Simulator (usbmuxd/simctl).
+pub fn alias_list_multi(state_dir: &Path) -> Result<Value> {
+    let aliases = load_aliases(state_dir)?;
+    let (adb_available, adb_error, android_online, hw_by_serial) = match RealAdb::new() {
+        Ok(adb) => match adb.list_devices(5.0) {
+            Ok(devs) => {
+                let online: Vec<AdbDeviceInfo> =
+                    devs.into_iter().filter(|d| d.state == "device").collect();
+                let mut hw = BTreeMap::new();
+                if aliases.values().any(|e| !e.hardware_serial.is_empty()) {
+                    for d in &online {
+                        let s = read_validated_hardware_serial(&adb, &d.serial, 4.0);
+                        if !s.is_empty() {
+                            hw.insert(d.serial.clone(), s);
+                        }
+                    }
+                }
+                (true, None, online, hw)
+            }
+            Err(e) => (false, Some(e.message), Vec::new(), BTreeMap::new()),
+        },
+        Err(e) => (false, Some(e.message), Vec::new(), BTreeMap::new()),
+    };
+
+    let (usbmuxd_available, simctl_available, ios_devs) = list_all_ios_devices(false, 4.0);
+    let android_refs: Vec<&AdbDeviceInfo> = android_online.iter().collect();
+
+    let mut items = Vec::with_capacity(aliases.len());
+    for (name, entry) in &aliases {
+        if let Some(ios_dev) = ios_devs.iter().find(|d| {
+            d.udid == entry.serial
+                || (!entry.hardware_serial.is_empty() && d.udid == entry.hardware_serial)
+        }) {
+            items.push(json!({
+                "alias": name,
+                "serial": entry.serial,
+                "platform": ios_dev.platform.as_str(),
+                "hardware_serial": ios_dev.udid,
+                "device_key": entry.device_key,
+                "status": "online",
+                "online": true,
+                "resolved_serial": ios_dev.udid,
+                "candidates": [ios_dev.udid],
+            }));
+            continue;
+        }
+        let is_ios_key =
+            entry.device_key.starts_with("ios_") || entry.device_key.starts_with("sim_");
+        if is_ios_key {
+            let prov_ok = (entry.device_key.starts_with("ios_") && usbmuxd_available)
+                || (entry.device_key.starts_with("sim_") && simctl_available);
+            items.push(json!({
+                "alias": name,
+                "serial": entry.serial,
+                "platform": if entry.device_key.starts_with("sim_") { "ios-sim" } else { "ios" },
+                "hardware_serial": if entry.hardware_serial.is_empty() { Value::Null } else { json!(entry.hardware_serial) },
+                "device_key": entry.device_key,
+                "status": if prov_ok { "offline" } else { "unknown" },
+                "online": if prov_ok { json!(false) } else { Value::Null },
+                "resolved_serial": Value::Null,
+                "candidates": [],
+            }));
+            continue;
+        }
+        if !adb_available {
+            items.push(json!({
+                "alias": name,
+                "serial": entry.serial,
+                "platform": "android",
+                "hardware_serial": if entry.hardware_serial.is_empty() { Value::Null } else { json!(entry.hardware_serial) },
+                "device_key": entry.device_key,
+                "status": "unknown",
+                "online": Value::Null,
+                "resolved_serial": Value::Null,
+                "candidates": [],
+            }));
+            continue;
+        }
+        match resolve_alias_against_inventory(entry, &android_refs, &hw_by_serial) {
+            AliasResolution::Unique(rser) => {
+                items.push(json!({
+                    "alias": name,
+                    "serial": entry.serial,
+                    "platform": "android",
+                    "hardware_serial": if entry.hardware_serial.is_empty() { Value::Null } else { json!(entry.hardware_serial) },
+                    "device_key": entry.device_key,
+                    "status": "online",
+                    "online": true,
+                    "resolved_serial": rser,
+                    "candidates": [rser],
+                }));
+            }
+            AliasResolution::Ambiguous(cands) => {
+                items.push(json!({
+                    "alias": name,
+                    "serial": entry.serial,
+                    "platform": "android",
+                    "hardware_serial": if entry.hardware_serial.is_empty() { Value::Null } else { json!(entry.hardware_serial) },
+                    "device_key": entry.device_key,
+                    "status": "ambiguous",
+                    "online": false,
+                    "resolved_serial": Value::Null,
+                    "candidates": cands,
+                }));
+            }
+            AliasResolution::Offline => {
+                items.push(json!({
+                    "alias": name,
+                    "serial": entry.serial,
+                    "platform": "android",
+                    "hardware_serial": if entry.hardware_serial.is_empty() { Value::Null } else { json!(entry.hardware_serial) },
+                    "device_key": entry.device_key,
+                    "status": "offline",
+                    "online": false,
+                    "resolved_serial": Value::Null,
+                    "candidates": [],
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "adb_available": adb_available,
+        "adb_error": adb_error,
+        "usbmuxd_available": usbmuxd_available,
+        "simctl_available": simctl_available,
+        "count": items.len(),
+        "aliases": items,
     }))
 }

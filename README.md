@@ -11,26 +11,27 @@
 </p>
 
 <p align="center">
-  <b>Give your AI agents full, unattended control over dedicated Android phones — from a single ~4.5 MB Rust binary.</b><br>
-  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. ~4ms startup, native ADB TCP wire protocol, direct calls/SMS/contacts, real mobile Chrome CDP bridge, live browser mirror, zero-token watchers, game dashcam, parallel fleets, and opt-in stdio MCP.
+  <b>Give your AI agents full, unattended control over Android phones, iPhones, and iOS Simulators — from one pure-Rust binary on macOS, Linux, and Windows.</b><br>
+  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. Native ADB TCP wire protocol for Android, native pure-Rust CoreDevice/RemoteXPC/HID/WDA for iPhone (zero Xcode on iOS 27+), iOS Simulator support, direct calls/SMS/contacts, real mobile Chrome CDP bridge, live browser mirror, zero-token watchers, game dashcam, parallel fleets, and opt-in stdio MCP.
 </p>
 
 ---
 
 ## Why Phontrol?
 
-Most phone-control tools either inject thousands of tokens of MCP tool definitions into every turn, or block unattended automation behind interactive approval popups. **Phontrol** is a single Rust binary designed for **dedicated Android phones** used for app automation, game testing, social/video workflows, and device QA.
+Most phone-control tools either inject thousands of tokens of MCP tool definitions into every turn, or block unattended automation behind interactive approval popups. **Phontrol** is a single pure-Rust binary designed for **dedicated Android phones, iPhones, and iOS Simulators** used for app automation, game testing, social/video workflows, and device QA.
 
-| | **Phontrol (Rust)** | Typical MCP Phone Servers | Human-in-the-Loop Gateways |
+| | **Phontrol (Pure Rust)** | Typical MCP Phone Servers | Human-in-the-Loop Gateways |
 | --- | :---: | :---: | :---: |
-| **Install & runtime** | Single ~4 MB binary (~4ms startup, 1-line curl/Cargo/Homebrew) | Python/Node + venv + server | Desktop app + companion APK |
-| **Context cost per turn** | ~65-line `SKILL.md` (loaded on demand) — *plus opt-in `phontrol mcp`* | 2,000–4,000+ tokens every turn | 2,000+ tokens every turn |
-| **Native ADB TCP wire protocol** | Zero-subprocess `host:devices-l`, `shell,v2`, `exec:` (+ Tailscale helpers) | Subprocess `adb` every call | Companion app |
+| **Platforms & hosts** | **Android + iPhone + iOS Simulator** on **macOS, Linux & Windows** | Usually single OS/platform | Desktop app + companion |
+| **Install & runtime** | Single pure-Rust binary (1-line curl / PowerShell / Cargo / Homebrew) | Python/Node + venv + server | Desktop app + companion APK |
+| **Context cost per turn** | ~80-line `SKILL.md` (loaded on demand) — *plus opt-in `phontrol mcp`* | 2,000–4,000+ tokens every turn | 2,000+ tokens every turn |
+| **Native wire protocols** | Android ADB TCP + iOS 27+ CoreDevice / `remoteAXService` / HID + WDA | Subprocess `adb` / Appium | Companion app |
 | **Live browser mirror (`mirror`)** | Built-in loopback MJPEG viewer with `[ref]` overlays & agent tap ripples | None | Desktop-only |
 | **Zero-token watchers (`watch`, `pixel`, `diff-shot`)** | Local Rust loops (image / text / color triggers + visual regression diffs) | LLM polling loop | None |
 | **Game dashcam (`dashcam`)** | Rolling in-memory frame + Java/native crash ring buffer (Unity/Godot/Vulkan) | None | None |
 | **Parallel multi-phone fleet (`fleet`)** | Built-in OS-thread fan-out (`status`, `macro`, `exec`) | Single-device only | Single-device only |
-| **Direct phone & Chrome CDP (`call`, `sms`, `contacts`, `browser`, `tunnel`)** | Zero-screenshot telephony/SMS/contacts + real mobile Chrome CDP/WebSocket bridge | Screenshots only | Screenshots only |
+| **Direct phone & Chrome CDP (`call`, `sms`, `contacts`, `browser`, `tunnel`)** | Zero-screenshot telephony/SMS/MMS/RCS + real mobile Chrome CDP bridge | Screenshots only | Screenshots only |
 | **Local OCR & vision (`--ocr-auto`, `find-image`, `--annotate`)** | Apple Vision (macOS) + Tesseract + native Rust NCC | Raw XML/screenshots only | Partial |
 
 ## What an Agent Actually Sees
@@ -67,36 +68,59 @@ ocr "SCORE 999" @320,750
 
 ## Quick Install (15 seconds)
 
-**Prerequisites:** A dedicated Android phone with **Developer options → USB debugging** enabled. Native ADB TCP wire protocol handles `devices`, `shell`, `screen`, `tap`, `shot`, `watch`, `mirror`, and `dashcam` directly against any running ADB server; install `adb` (`brew install android-platform-tools` on macOS, `sudo apt install adb` on Ubuntu/Debian) to start the local ADB server and for `push`, `pull`, `app install`, and `wifi`.
+**Prerequisites:**
+- **Android:** Enable **Developer options → USB debugging** (`adb` via `brew install android-platform-tools` / `apt install adb` / Android Platform Tools on Windows).
+- **iPhone (iOS 27+):** Enable **Developer Mode** and trust this computer — **no Xcode required** on macOS (built-in `usbmuxd`), Linux (`sudo apt install usbmuxd`), or Windows (**Apple Devices** / iTunes). Older **iOS 17.4–26** falls back to WebDriverAgent over USB.
+- **iOS Simulator (macOS):** Boot any Xcode Simulator and target it immediately with `--platform ios-sim` (add WebDriverAgent on `127.0.0.1:8100` for full UI tree & touch, or use `--ocr-auto` + `simctl` right out of the box).
 
 ```bash
-# 1. One-line SHA-256 verified binary install (macOS arm64/x86_64, Linux x86_64)
+# 1. One-line SHA-256 verified binary install
+# macOS (arm64/x86_64) & Linux (x86_64):
 curl -fsSL https://raw.githubusercontent.com/tamler/phontrol/main/install.sh | sh
+# Windows (PowerShell x86_64):
+# irm https://raw.githubusercontent.com/tamler/phontrol/main/install.ps1 | iex
 
-# 2. Verify ADB, transport security, device auth, screen lock, IME, u2 server, and OCR
+# 2. Verify Android ADB, iOS usbmuxd, iOS Simulator, and OCR
 phontrol doctor
 
-# 3. (Optional) One-time setup for Unicode/emoji IME & fast JSON-RPC hierarchy server
+# 3. Discover all connected Android phones, iPhones, and booted iOS Simulators
+phontrol devices --details
+
+# 4. (Android optional) One-time setup for Unicode/emoji IME & fast JSON-RPC hierarchy server
 phontrol setup
 
-# 4. Install the bundled agent skill (for Antigravity, Codex, Claude Code)
+# 5. Install the bundled agent skill (for Antigravity, Codex, Claude Code)
 phontrol skill install --target both
 ```
 
 <details>
-<summary><b>Alternative install methods (Cargo, Homebrew, Prebuilt Tarballs)</b></summary>
+<summary><b>Alternative install methods (Cargo, Homebrew, Prebuilt Tarballs/Zips)</b></summary>
 
 - **Cargo (Rust 1.88+):**
   ```bash
   cargo install --git https://github.com/tamler/phontrol
+  # Or ultra-slim Android-only build (~4 MB, zero iOS deps):
+  cargo install --git https://github.com/tamler/phontrol --no-default-features
   ```
 - **Homebrew (HEAD from repo formula):**
   ```bash
   brew install --HEAD https://raw.githubusercontent.com/tamler/phontrol/main/Formula/phontrol.rb
   ```
-- **Prebuilt tarballs + SHA-256 checksums:** Attached to every [GitHub Release](https://github.com/tamler/phontrol/releases) (`phontrol-macos-arm64.tar.gz`, `phontrol-macos-x86_64.tar.gz`, `phontrol-linux-x86_64.tar.gz`).
+- **Prebuilt binaries + SHA-256 checksums:** Attached to every [GitHub Release](https://github.com/tamler/phontrol/releases) (`phontrol-macos-arm64.tar.gz`, `phontrol-macos-x86_64.tar.gz`, `phontrol-linux-x86_64.tar.gz`, `phontrol-windows-x86_64.zip`).
 
 </details>
+
+## What's New in `v0.10.0` — Pure-Rust iPhone, iOS Simulator & Windows Support
+
+1. **Pure-Rust iOS 27+ CoreDevice Backend (`src/ios/` — Zero Go, Zero Xcode, Zero Root):**
+   - Built on pure-Rust `idevice` (`rustls` + `jktcp` userspace IPv6 tunnel) with an in-binary warm session daemon (loopback TCP + 256-bit bearer token in `0600` state file, auto-stopping display streams after 30s idle and exiting cleanly after 5m idle — works identically on **macOS, Linux, and Windows**).
+   - Pure-Rust **`remoteAXService`** DTX/NSKeyedArchiver client feeding live iOS 27+ accessibility trees directly into `phontrol`'s `[epoch.n]` ref engine, `--diff`, `-i`, `find-text`, `scroll-to`, and `assert`.
+   - CoreDevice **Universal HID** touch/long-press/swipe (24 MHz mach-tick timestamps), Indigo hardware buttons, and `localOnly` pasteboard typing (never overwrites your Mac/iPad Universal Clipboard!).
+2. **iOS 17.4–26 WebDriverAgent & macOS iOS Simulator Support:**
+   - Automatic USB WebDriverAgent fallback (`idevice::services::wda`) on iOS 17.4–26, plus native macOS iOS Simulator control (`--platform ios-sim` via `xcrun simctl` + optional WDA + Apple Vision `--ocr-auto`).
+3. **Unified Multi-Platform Discovery, Aliases & MCP:**
+   - `phontrol devices --details`, `phontrol alias set|list|remove`, `phontrol doctor`, and `phontrol mcp` seamlessly discover and route **Android (`[android]`), physical iPhone (`[ios]`), and iOS Simulator (`[ios-sim]`)**, with a global `--platform <android|ios|ios-sim>` (`PHONTROL_PLATFORM`) selector and clear `unsupported_on_ios` errors for Android-only OS providers (`sms`, `call`, `contacts`, `browser cdp`).
+4. **Windows First-Class Support:** Added `adb.exe` / `curl.exe` support, `install.ps1` SHA-256 PowerShell installer, and `windows-latest` (`x86_64-pc-windows-msvc`) CI + GitHub Release builds.
 
 ## What's New in `v0.9.0` — Device Identity & Local Aliases
 
@@ -269,18 +293,20 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.9.2` (Rust) |
+| Surface | Status in `v0.10.0` (Pure Rust) |
 | --- | --- |
-| **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (native Apple Vision OCR) |
-| **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (`tesseract` OCR fallback) |
-| **Android 11 & Android 15 (`arm64-v8a`) over USB-C** | Live-verified `doctor`, `devices --details`, `sms list --include-mms` (SMS + mirrored RCS), `digest --peek`, `screen -i`, `call status`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery`; mutating, CDP WebSocket, digest pagination, `scroll-to`, `find-text`, `assert`, `alias` & security flows covered by 22 Rust test suites |
-| **Android 10–15 (other OEMs)** | Designed for; device reports welcome |
+| **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (Android + iOS `usbmuxd` + Xcode Simulator + native Apple Vision OCR) |
+| **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (Android + iOS `usbmuxd` + `tesseract` OCR fallback) |
+| **Windows (`x86_64-pc-windows-msvc`)** | Verified in GitHub Actions CI + `install.ps1` (Android `adb.exe` + iOS `usbmuxd` via Apple Devices/iTunes) |
+| **Android 11 & Android 15 (`arm64-v8a`) over USB-C** | Live-verified `doctor`, `devices --details`, `sms list --include-mms`, `digest --peek`, `screen -i`, `call status`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery`; 23 Rust test suites (both full & `--no-default-features`) |
+| **iOS Simulator (iOS 26.5 on Xcode 27.2)** | Live-verified `devices --details`, `doctor`, `status`, `screen --ocr-auto` (Apple Vision), `pixel`, `app list`, and `unsupported_on_ios` guards |
+| **Physical iPhone (iOS 27+ CoreDevice / iOS 17.4–26 WDA)** | Pure-Rust `idevice` CoreDevice tunnel, `remoteAXService`, 24 MHz HID, `localOnly` pasteboard, and WDA XML parser implemented & unit-tested; live iOS 27+ hardware reports welcome |
 
-*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
+*Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Stock (non-jailbroken) iOS does not expose Android-style OS providers (`sms`, `call`, `contacts`, `notifications` DB, Chrome CDP); those commands return `unsupported_on_ios` cleanly. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
 
 ## Command Reference
 
-Global options (before subcommand): `-s/--serial <serial_or_alias>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
+Global options (before subcommand): `-s/--serial <serial_udid_or_alias>`, `--platform <android|ios|ios-sim>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
 <summary><b>All 54 Commands & Exit Codes</b></summary>

@@ -3980,3 +3980,143 @@ fn test_v092_sms_list_include_mms_and_rcs_merge() {
     .unwrap();
     assert_eq!(bad["error"]["code"], -32602);
 }
+
+#[test]
+fn test_v0100_ios_backend_parsing_axp_wda_and_simctl() {
+    use phontrol::ios::discovery::parse_simctl_devices_json;
+    use phontrol::ios::wda::{map_xcui_role, parse_wda_source_xml};
+    use phontrol::ios::{
+        DevicePlatform, compute_ios_device_key, ios_backend_hint, mach_24mhz_ticks_from_nanos,
+        parse_cg_rect, parse_ios_major_version, pixel_to_hid_norm,
+    };
+
+    // 1. Platform parsing, keys, version & backend selection
+    assert_eq!(
+        DevicePlatform::parse("android"),
+        Some(DevicePlatform::Android)
+    );
+    assert_eq!(DevicePlatform::parse("iphone"), Some(DevicePlatform::Ios));
+    assert_eq!(
+        DevicePlatform::parse("ios-sim"),
+        Some(DevicePlatform::IosSim)
+    );
+    assert_eq!(
+        DevicePlatform::parse("simulator"),
+        Some(DevicePlatform::IosSim)
+    );
+    assert_eq!(DevicePlatform::parse("blackberry"), None);
+
+    assert!(compute_ios_device_key("00008130-ABCD", DevicePlatform::Ios).starts_with("ios_"));
+    assert!(compute_ios_device_key("D998E389-SIM", DevicePlatform::IosSim).starts_with("sim_"));
+    assert_eq!(parse_ios_major_version("27.0.1"), Some(27));
+    assert_eq!(parse_ios_major_version("18.4"), Some(18));
+    assert_eq!(
+        ios_backend_hint("27.0.1", DevicePlatform::Ios),
+        "coredevice"
+    );
+    assert_eq!(ios_backend_hint("26.5", DevicePlatform::Ios), "wda");
+    assert_eq!(
+        ios_backend_hint("26.5", DevicePlatform::IosSim),
+        "simctl+wda"
+    );
+
+    // 2. Geometry & 24 MHz mach ticks
+    assert_eq!(
+        parse_cg_rect("{{12.5, 44}, {375, 812}}"),
+        Some((12.5, 44.0, 375.0, 812.0))
+    );
+    assert_eq!(parse_cg_rect("invalid"), None);
+    assert_eq!(pixel_to_hid_norm(0, 0, 1179, 2556), (0, 0));
+    assert_eq!(pixel_to_hid_norm(1179, 2556, 1179, 2556), (65535, 65535));
+    let (mx, my) = pixel_to_hid_norm(590, 1278, 1179, 2556);
+    assert!((mx as i32 - 32768).abs() <= 40);
+    assert!((my as i32 - 32768).abs() <= 40);
+    // 1 second = 1_000_000_000 ns = 24_000_000 ticks at 24 MHz
+    assert_eq!(mach_24mhz_ticks_from_nanos(1_000_000_000), 24_000_000);
+
+    // 3. simctl JSON parser filters to iOS runtimes and respects booted vs shutdown
+    let sim_json = r#"{
+        "devices": {
+            "com.apple.CoreSimulator.SimRuntime.watchOS-12-0": [
+                {"udid": "WATCH-1", "name": "Apple Watch", "state": "Booted", "isAvailable": true}
+            ],
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+                {"udid": "SIM-BOOTED", "name": "iPhone 17e", "state": "Booted", "isAvailable": true},
+                {"udid": "SIM-SHUT", "name": "iPhone 17 Pro", "state": "Shutdown", "isAvailable": true}
+            ]
+        }
+    }"#;
+    let booted = parse_simctl_devices_json(sim_json, false);
+    assert_eq!(booted.len(), 1);
+    assert_eq!(booted[0].udid, "SIM-BOOTED");
+    assert_eq!(booted[0].os_version, "26.5");
+    assert_eq!(booted[0].platform, DevicePlatform::IosSim);
+    assert_eq!(parse_simctl_devices_json(sim_json, true).len(), 2);
+
+    // 4. WDA XML parser scales points -> 3x pixels, redacts passwords, clips scroll areas
+    assert_eq!(map_xcui_role("XCUIElementTypeButton"), "button");
+    assert_eq!(map_xcui_role("XCUIElementTypeSecureTextField"), "input");
+    assert_eq!(map_xcui_role("XCUIElementTypeSwitch"), "switch");
+    let wda_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Settings" bundleId="com.apple.Preferences" x="0" y="0" width="393" height="852" visible="true" enabled="true">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" name="SignInBtn" label="Sign In" x="20" y="100" width="353" height="44" visible="true" enabled="true" accessible="true"/>
+        <XCUIElementTypeSecureTextField type="XCUIElementTypeSecureTextField" name="PassField" value="supersecret123" placeholderValue="Password" x="20" y="160" width="353" height="44" visible="true" enabled="true" focused="true" accessible="true"/>
+        <XCUIElementTypeSwitch type="XCUIElementTypeSwitch" name="WifiToggle" label="Wi-Fi" value="1" x="300" y="220" width="51" height="31" visible="true" enabled="true" accessible="true"/>
+        <XCUIElementTypeScrollView type="XCUIElementTypeScrollView" x="0" y="300" width="393" height="200" visible="true" enabled="true">
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="Visible Row" x="10" y="320" width="300" height="40" visible="true" enabled="true" accessible="true"/>
+            <XCUIElementTypeButton type="XCUIElementTypeButton" label="Clipped Row" x="10" y="600" width="300" height="40" visible="true" enabled="true" accessible="true"/>
+        </XCUIElementTypeScrollView>
+    </XCUIElementTypeApplication>"#;
+    let (els, bundle) = parse_wda_source_xml(wda_xml, 3.0, 3.0, 1179, 2556).unwrap();
+    assert_eq!(bundle, "com.apple.Preferences");
+    let btn = els.iter().find(|e| e.label == "Sign In").unwrap();
+    assert_eq!(btn.role, "button");
+    assert_eq!(btn.bounds.x, 60);
+    assert_eq!(btn.bounds.y, 300);
+    let pass = els.iter().find(|e| e.resource_id == "PassField").unwrap();
+    assert!(pass.password);
+    assert_eq!(pass.label, "••••");
+    assert!(!pass.full_text.contains("supersecret"));
+    let sw = els.iter().find(|e| e.resource_id == "WifiToggle").unwrap();
+    assert_eq!(sw.role, "switch");
+    assert!(sw.states.iter().any(|s| s == "checked"));
+    assert!(els.iter().any(|e| e.label == "Visible Row"));
+    assert!(!els.iter().any(|e| e.label == "Clipped Row"));
+
+    // 5. Pure-Rust remoteAXService AXPTranslatorRequest NSKeyedArchiver round-trip
+    #[cfg(feature = "ios")]
+    {
+        use phontrol::ios::rax::{
+            AxpObject, AxpRequest, AxpVal, archive_axp_request, map_axp_role, unarchive_axp,
+        };
+        assert_eq!(map_axp_role(9, 0), "button");
+        assert_eq!(map_axp_role(50, 0), "input");
+        assert_eq!(map_axp_role(0, 9), "tab");
+
+        let encoded = archive_axp_request(&AxpRequest {
+            req_type: 5,
+            attribute: 0,
+            object: Some(AxpObject {
+                pid: 4242,
+                id: 99,
+                is_app: true,
+            }),
+            attrs: Some(vec![21, 33, 61]),
+        })
+        .unwrap();
+        let decoded = unarchive_axp(&encoded).unwrap();
+        match decoded {
+            AxpVal::Dict(m) => {
+                assert_eq!(m.get("requestType").and_then(AxpVal::as_i64), Some(5));
+                assert_eq!(
+                    m.get("translation").and_then(AxpVal::as_object),
+                    Some(&AxpObject {
+                        pid: 4242,
+                        id: 99,
+                        is_app: true
+                    })
+                );
+            }
+            other => panic!("expected Dict from archived AXPTranslatorRequest, got {other:?}"),
+        }
+    }
+}

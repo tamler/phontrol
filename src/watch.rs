@@ -62,8 +62,8 @@ pub fn color_distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
     (dr * dr + dg * dg + db * db).sqrt()
 }
 
-pub fn inspect_pixel(
-    driver: &PhoneDriver<'_>,
+pub fn inspect_pixel_in_image(
+    img: &DynamicImage,
     coord: &str,
     radius: u32,
     expect_hex: Option<&str>,
@@ -86,8 +86,7 @@ pub fn inspect_pixel(
         Some(h) => Some(parse_hex_color(h)?),
         None => None,
     };
-    let (img, _) = capture_pil_image(driver.adb, &driver.device.serial, 12.0)?;
-    let (r, g, b) = sample_pixel_rgb(&img, x as u32, y as u32, radius)?;
+    let (r, g, b) = sample_pixel_rgb(img, x as u32, y as u32, radius)?;
     let hex = format!("#{r:02x}{g:02x}{b:02x}");
 
     let (matched, distance) = if let Some(exp) = expected {
@@ -108,6 +107,17 @@ pub fn inspect_pixel(
         "distance": distance,
         "matched": matched,
     }))
+}
+
+pub fn inspect_pixel(
+    driver: &PhoneDriver<'_>,
+    coord: &str,
+    radius: u32,
+    expect_hex: Option<&str>,
+    tolerance: f64,
+) -> Result<Value> {
+    let (img, _) = capture_pil_image(driver.adb, &driver.device.serial, 12.0)?;
+    inspect_pixel_in_image(&img, coord, radius, expect_hex, tolerance)
 }
 
 pub fn diff_screenshots(

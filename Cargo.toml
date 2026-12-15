@@ -1,18 +1,30 @@
 [package]
 name = "phontrol"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Unattended, context-efficient Android phone control CLI for AI agents, game testing, and automation."
+description = "Unattended, context-efficient Android & iOS phone control CLI for AI agents, game testing, and automation."
 license = "Apache-2.0"
 repository = "https://github.com/tamler/phontrol"
 readme = "README.md"
-keywords = ["android", "adb", "automation", "cli", "ai-agents"]
+keywords = ["android", "ios", "iphone", "automation", "cli"]
 categories = ["command-line-utilities", "development-tools::testing"]
 
 [[bin]]
 name = "phontrol"
 path = "src/main.rs"
+
+[features]
+default = ["ios"]
+ios = [
+  "dep:futures",
+  "dep:idevice",
+  "dep:ns-keyed-archive",
+  "dep:plist",
+  "dep:rand",
+  "dep:tokio",
+  "dep:uuid",
+]
 
 [dependencies]
 base64 = "0.22"
@@ -27,6 +39,36 @@ serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
+
+# Pure-Rust iOS CoreDevice / RemoteXPC / WDA backend (macOS, Linux, Windows; no Go/Xcode needed for iOS 27+)
+futures = { version = "0.3", optional = true }
+idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a819177fcd51fcfbf92f1087a1", default-features = false, features = [
+  "ring",
+  "usbmuxd",
+  "core_device_proxy",
+  "tunnel_tcp_stack",
+  "rsd",
+  "xpc",
+  "core_device",
+  "display_stream",
+  "dvt",
+  "device_info",
+  "application_listing",
+  "condition_inducer",
+  "cryptexd",
+  "wda",
+  "installation_proxy",
+  "springboardservices",
+  "screenshotr",
+  "syslog_relay",
+  "afc",
+  "pair",
+], optional = true }
+ns-keyed-archive = { version = "0.1", optional = true }
+plist = { version = "1.8", optional = true }
+rand = { version = "0.10", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
 
 [profile.release]
 opt-level = 3

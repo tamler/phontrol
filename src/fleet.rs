@@ -400,6 +400,7 @@ fn validate_fleet_exec_args(sub_args: &[String], multi_device: bool) -> Result<(
             ));
         }
         Commands::Mcp
+        | Commands::IosDaemon { .. }
         | Commands::Mirror(_)
         | Commands::Browser {
             sub: BrowserCmd::Cdp { .. },

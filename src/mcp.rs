@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use crate::adb::{AdbClient, RealAdb, validate_package_name};
 use crate::browser::{DEFAULT_CHROME_SOCKET, browser_eval, browser_extract, browser_open};
 use crate::comms::{contacts_list, sms_list_with_options};
-use crate::devices::{list_devices_report_parallel, resolve_device_with_aliases};
+#[cfg(feature = "ios")]
+use crate::devices::{TargetDevice, resolve_target_device};
+use crate::devices::{list_all_devices_report, resolve_device_with_aliases};
 use crate::digest::{DigestOptions, parse_pkg_filters, run_digest, validate_digest_options};
 use crate::doctor::run_doctor_with_state_dir;
 use crate::driver::PhoneDriver;
@@ -17,6 +19,8 @@ use crate::popups::dismiss_popups;
 use crate::state::{DeviceStateStore, resolve_state_dir};
 use crate::vision::parse_scales;
 use crate::watch::inspect_pixel;
+#[cfg(feature = "ios")]
+use crate::watch::inspect_pixel_in_image;
 
 const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 
@@ -583,12 +587,8 @@ fn dispatch_mcp_tool(
             Ok(b) => b,
             Err(e) => return McpCallOutcome::InvalidParams(e),
         };
-        let adb = match RealAdb::new() {
-            Ok(a) => a,
-            Err(e) => return McpCallOutcome::ExecError(e),
-        };
         let sdir = resolve_state_dir(state_dir);
-        return match list_devices_report_parallel(&adb, &sdir, details, 10.0) {
+        return match list_all_devices_report(&sdir, details, 10.0, None) {
             Ok(data) => McpCallOutcome::Ok(data),
             Err(e) => McpCallOutcome::ExecError(e),
         };
@@ -980,11 +980,188 @@ fn dispatch_mcp_tool(
         Err(msg) => return McpCallOutcome::InvalidParams(msg),
     };
 
+    let sdir = resolve_state_dir(state_dir);
+
+    #[cfg(feature = "ios")]
+    if let Ok(TargetDevice::Ios(ios_drv)) = resolve_target_device(serial, None, &sdir, 10.0) {
+        let needs_lock = !matches!(
+            name,
+            "phontrol_pixel" | "phontrol_wait" | "phontrol_assert" | "phontrol_find_text"
+        );
+        let _lock = if needs_lock {
+            match ios_drv.store.lock(lock_timeout) {
+                Ok(g) => Some(g),
+                Err(e) => return McpCallOutcome::ExecError(e),
+            }
+        } else {
+            None
+        };
+        let ios_res: Result<Value> = match name {
+            "phontrol_screen" => {
+                let mode = if v["ocr"].as_bool() == Some(true) {
+                    "on"
+                } else if v["ocr_auto"].as_bool() == Some(true) {
+                    "auto"
+                } else {
+                    "off"
+                };
+                ios_drv.capture_screen(
+                    v["diff"].as_bool().unwrap_or(false),
+                    v["session"].as_str().unwrap_or("default"),
+                    mode,
+                    Some(120),
+                    v["interactive"].as_bool().unwrap_or(false),
+                )
+            }
+            "phontrol_tap" => ios_drv.tap(
+                v["target"].as_str().unwrap(),
+                v["long_ms"].as_u64().map(|x| x as u32),
+                v["double"].as_bool().unwrap_or(false),
+            ),
+            "phontrol_hold" => ios_drv.tap(
+                v["target"].as_str().unwrap(),
+                Some(v["ms"].as_u64().unwrap_or(1000) as u32),
+                false,
+            ),
+            "phontrol_tap_text" => {
+                let mode = if v["ocr"].as_bool() == Some(true) {
+                    "on"
+                } else if v["ocr_fallback"].as_bool() == Some(true) {
+                    "auto"
+                } else {
+                    "off"
+                };
+                ios_drv.tap_text(
+                    v["query"].as_str().unwrap(),
+                    v["exact"].as_bool().unwrap_or(false),
+                    mode,
+                    v["index"].as_u64().map(|x| x as usize),
+                    None,
+                    false,
+                )
+            }
+            "phontrol_find_text" => {
+                let mode = if v["ocr"].as_bool() == Some(true) {
+                    "on"
+                } else if v["ocr_fallback"].as_bool() == Some(true) {
+                    "auto"
+                } else {
+                    "off"
+                };
+                ios_drv.find_text(
+                    v["query"].as_str().unwrap(),
+                    v["exact"].as_bool().unwrap_or(false),
+                    mode,
+                    v["max_matches"].as_u64().unwrap_or(50) as usize,
+                )
+            }
+            "phontrol_scroll_to" => ios_drv.scroll_to(
+                v["query"].as_str().unwrap(),
+                v["direction"].as_str().unwrap_or("down"),
+                v["max_scrolls"].as_u64().unwrap_or(6) as usize,
+                v["distance"].as_f64().unwrap_or(0.6),
+                v["exact"].as_bool().unwrap_or(false),
+                v["ocr"].as_bool().unwrap_or(false),
+                v["tap"].as_bool().unwrap_or(false),
+            ),
+            "phontrol_assert" => {
+                let texts: Vec<String> = v["text"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let gones: Vec<String> = v["gone"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ios_drv.assert_state(
+                    &texts,
+                    &gones,
+                    v["pkg"].as_str(),
+                    v["not_pkg"].as_str(),
+                    v["unlocked"].as_bool().unwrap_or(false),
+                    v["ocr"].as_bool().unwrap_or(false),
+                )
+            }
+            "phontrol_type" => ios_drv.type_text(
+                v["text"].as_str().unwrap(),
+                v["ref"].as_str(),
+                v["clear"].as_bool().unwrap_or(false),
+                v["enter"].as_bool().unwrap_or(false),
+            ),
+            "phontrol_scroll" => ios_drv.scroll(
+                v["direction"].as_str().unwrap_or("down"),
+                v["distance"].as_f64().unwrap_or(0.6),
+            ),
+            "phontrol_key" => ios_drv.key(v["name"].as_str().unwrap()),
+            "phontrol_open" => ios_drv.open_uri(v["uri"].as_str().unwrap(), v["pkg"].as_str()),
+            "phontrol_wait" => {
+                let any_texts: Vec<String> = v["any_text"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ios_drv.wait_for(
+                    v["text"].as_str(),
+                    &any_texts,
+                    v["gone"].as_str(),
+                    v["pkg"].as_str(),
+                    v["not_pkg"].as_str(),
+                    v["change"].as_bool().unwrap_or(false),
+                    v["stable_frame"].as_bool().unwrap_or(false),
+                    v["ocr"].as_bool().unwrap_or(false),
+                    v["timeout"].as_f64().unwrap_or(30.0),
+                    0.3,
+                )
+            }
+            "phontrol_find_image" => {
+                let scales = parse_scales(v["scales"].as_str().unwrap_or("1.0"))
+                    .unwrap_or_else(|_| vec![1.0]);
+                ios_drv.find_image(
+                    Path::new(v["template"].as_str().unwrap()),
+                    v["threshold"].as_f64().unwrap_or(0.85),
+                    v["crop"].as_str(),
+                    &scales,
+                    v["tap"].as_bool().unwrap_or(false),
+                )
+            }
+            "phontrol_pixel" => ios_drv.capture_image().and_then(|img| {
+                inspect_pixel_in_image(
+                    &img,
+                    v["coord"].as_str().unwrap(),
+                    v["radius"].as_u64().unwrap_or(0) as u32,
+                    v["expect"].as_str(),
+                    v["tolerance"].as_f64().unwrap_or(20.0),
+                )
+            }),
+            other => Err(PhontrolError::device(
+                "unsupported_on_ios",
+                format!("MCP tool `{other}` is Android-only."),
+            )),
+        };
+        return match ios_res {
+            Ok(data) => McpCallOutcome::Ok(data),
+            Err(e) => McpCallOutcome::ExecError(e),
+        };
+    }
+
     let adb = match RealAdb::new() {
         Ok(a) => a,
         Err(e) => return McpCallOutcome::ExecError(e),
     };
-    let sdir = resolve_state_dir(state_dir);
     let dev = match resolve_device_with_aliases(&adb, serial, &sdir, 10.0) {
         Ok(d) => d,
         Err(e) => return McpCallOutcome::ExecError(e),

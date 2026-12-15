@@ -13,6 +13,7 @@ pub mod driver;
 pub mod errors;
 pub mod fleet;
 pub mod intents;
+pub mod ios;
 pub mod macro_rec;
 pub mod mcp;
 pub mod media;

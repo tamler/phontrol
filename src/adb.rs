@@ -193,8 +193,9 @@ pub fn find_adb_binary() -> Result<String> {
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {
+        let bin_name = if cfg!(windows) { "adb.exe" } else { "adb" };
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("adb");
+            let candidate = dir.join(bin_name);
             if candidate.is_file() {
                 return Ok(candidate.to_string_lossy().to_string());
             }

@@ -267,8 +267,9 @@ pub fn resolve_or_fetch_u2_apk(override_path: Option<&Path>) -> Result<PathBuf> 
         return Ok(cached);
     }
 
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let tmp = cache_dir.join(format!(".u2-{U2_APK_VERSION}.{}.tmp", std::process::id()));
-    let status = Command::new("curl")
+    let status = Command::new(curl_bin)
         .args([
             "--proto",
             "=https",
