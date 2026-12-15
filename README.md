@@ -70,7 +70,7 @@ ocr "SCORE 999" @320,750
 
 **Prerequisites:**
 - **Android:** Enable **Developer options → USB debugging** (`adb` via `brew install android-platform-tools` / `apt install adb` / Android Platform Tools on Windows).
-- **iPhone (iOS 27+):** Enable **Developer Mode** and trust this computer — **no Xcode required** on macOS (built-in `usbmuxd`), Linux (`sudo apt install usbmuxd`), or Windows (**Apple Devices** / iTunes). Older **iOS 17.4–26** falls back to WebDriverAgent over USB.
+- **iPhone (iOS 27+):** Enable **Developer Mode** (`Settings → Privacy & Security → Developer Mode`, verified automatically by `phontrol doctor` / `devices --details`) and trust this computer — **no Xcode required** on macOS (built-in `usbmuxd`), Linux (`sudo apt install usbmuxd`), or Windows (**Apple Devices** / iTunes). Older **iOS 17.4–26** falls back to WebDriverAgent over USB.
 - **iOS Simulator (macOS):** Boot any Xcode Simulator and target it immediately with `--platform ios-sim` (add WebDriverAgent on `127.0.0.1:8100` for full UI tree & touch, or use `--ocr-auto` + `simctl` right out of the box).
 
 ```bash
@@ -300,7 +300,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 | **Windows (`x86_64-pc-windows-msvc`)** | Verified in GitHub Actions CI + `install.ps1` (Android `adb.exe` + iOS `usbmuxd` via Apple Devices/iTunes) |
 | **Android 11 & Android 15 (`arm64-v8a`) over USB-C** | Live-verified `doctor`, `devices --details`, `sms list --include-mms`, `digest --peek`, `screen -i`, `call status`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery`; 23 Rust test suites (both full & `--no-default-features`) |
 | **iOS Simulator (iOS 26.5 on Xcode 27.2)** | Live-verified `devices --details`, `doctor`, `status`, `screen --ocr-auto` (Apple Vision), `pixel`, `app list`, and `unsupported_on_ios` guards |
-| **Physical iPhone (iOS 27+ CoreDevice / iOS 17.4–26 WDA)** | Pure-Rust `idevice` CoreDevice tunnel, `remoteAXService`, 24 MHz HID, `localOnly` pasteboard, and WDA XML parser implemented & unit-tested; live iOS 27+ hardware reports welcome |
+| **Physical iPhone (iOS 27+ CoreDevice / iOS 17.4–26 WDA)** | Live-verified USB discovery, paired lockdown `battery`, `app list`, and pure-Rust AMFI `ios_developer_mode` diagnostics on iPhone 16 Pro Max (iOS 27.2.1); CoreDevice tunnel, `remoteAXService`, 24 MHz HID, `localOnly` pasteboard, and WDA XML parser unit-tested (Developer Mode required on-device for live CoreDevice UI/touch) |
 
 *Boundaries:* Primary display (`displayId=0`) only. Windows marked `FLAG_SECURE` withhold pixels from Android's `screencap`. Stock (non-jailbroken) iOS does not expose Android-style OS providers (`sms`, `call`, `contacts`, `notifications` DB, Chrome CDP); those commands return `unsupported_on_ios` cleanly. No binary APKs are committed to git; `phontrol setup` downloads and SHA-256-verifies the optional MIT-licensed `openatx/uiautomator2` helper APK on demand.
 

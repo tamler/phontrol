@@ -127,6 +127,42 @@ impl CoreDeviceSession {
         mach_24mhz_ticks_from_nanos(self.hid_epoch.elapsed().as_nanos())
     }
 
+    /// Query whether iOS Developer Mode is enabled via AMFI/lockdown (works even without a tunnel).
+    pub async fn check_developer_mode(&self) -> Option<bool> {
+        if let Ok(mut amfi) = idevice::amfi::AmfiClient::connect(&self.provider).await
+            && let Ok(enabled) = amfi.get_developer_mode_status().await
+        {
+            return Some(enabled);
+        }
+        if let Ok(mut mux) = UsbmuxdConnection::default().await
+            && let Ok(pair_rec) = mux.get_pair_record(&self.udid).await
+            && let Ok(mut lc) = LockdownClient::connect(&self.provider).await
+            && lc.start_session(&pair_rec).await.is_ok()
+            && let Ok(v) = lc
+                .get_value(
+                    Some("DeveloperModeStatus"),
+                    Some("com.apple.security.mac.amfi"),
+                )
+                .await
+        {
+            return v.as_boolean();
+        }
+        None
+    }
+
+    async fn developer_mode_disabled_error(&self, action: &str) -> Option<PhontrolError> {
+        if self.check_developer_mode().await == Some(false) {
+            return Some(PhontrolError::device(
+                "ios_developer_mode_disabled",
+                format!(
+                    "Cannot {action}: Developer Mode is OFF on this iPhone (iOS {}). Enable Settings -> Privacy & Security -> Developer Mode, reboot, and reconnect over USB.",
+                    self.os_version
+                ),
+            ));
+        }
+        None
+    }
+
     pub async fn ensure_tunnel(&mut self) -> Result<()> {
         if self.adapter.is_some() && self.handshake.is_some() {
             return Ok(());
@@ -271,37 +307,64 @@ impl CoreDeviceSession {
     }
 
     pub async fn screenshot_png(&mut self) -> Result<Vec<u8>> {
+        let coredevice_err: Option<String>;
         // 1. CoreDevice ScreenCaptureService (fastest on iOS 27+)
-        if self.ensure_tunnel().await.is_ok() {
-            let adapter = self.adapter.as_mut().unwrap();
-            let handshake = self.handshake.as_mut().unwrap();
-            if let Ok(mut sc) = ScreenCaptureServiceClient::connect_rsd(adapter, handshake).await
-                && let Ok(bytes) = sc.take_screenshot(None, ImageFormat::Png).await
-                && !bytes.is_empty()
-            {
-                self.update_dims_from_png(&bytes);
-                return Ok(bytes);
+        match self.ensure_tunnel().await {
+            Ok(()) => {
+                let adapter = self.adapter.as_mut().unwrap();
+                let handshake = self.handshake.as_mut().unwrap();
+                match ScreenCaptureServiceClient::connect_rsd(adapter, handshake).await {
+                    Ok(mut sc) => match sc.take_screenshot(None, ImageFormat::Png).await {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            self.update_dims_from_png(&bytes);
+                            return Ok(bytes);
+                        }
+                        Ok(_) => {
+                            coredevice_err = Some("ScreenCaptureService returned empty PNG".into());
+                        }
+                        Err(e) => {
+                            coredevice_err = Some(format!("ScreenCaptureService failed: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        coredevice_err = Some(format!("ScreenCaptureService unavailable: {e}"));
+                    }
+                }
+                // 2. DVT ScreenshotClient fallback over tunnel
+                if let Ok(mut rsc) = RemoteServerClient::connect_rsd(adapter, handshake).await
+                    && let Ok(mut dvt_sc) = ScreenshotClient::new(&mut rsc).await
+                    && let Ok(bytes) = dvt_sc.take_screenshot().await
+                    && !bytes.is_empty()
+                {
+                    self.update_dims_from_png(&bytes);
+                    return Ok(bytes);
+                }
             }
-            // 2. DVT ScreenshotClient fallback over tunnel
-            if let Ok(mut rsc) = RemoteServerClient::connect_rsd(adapter, handshake).await
-                && let Ok(mut dvt_sc) = ScreenshotClient::new(&mut rsc).await
-                && let Ok(bytes) = dvt_sc.take_screenshot().await
-                && !bytes.is_empty()
-            {
-                self.update_dims_from_png(&bytes);
-                return Ok(bytes);
+            Err(e) => {
+                coredevice_err = Some(e.message);
             }
         }
         // 3. WDA fallback over USB port 8100 (iOS 17.4–26)
         let wda = WdaClient::new(&self.provider);
-        let bytes = wda
-            .screenshot(self.wda_session_id.as_deref())
-            .await
-            .map_err(|e| {
-                PhontrolError::device("screenshot_failed", format!("iOS screenshot failed: {e}"))
-            })?;
-        self.update_dims_from_png(&bytes);
-        Ok(bytes)
+        match wda.screenshot(self.wda_session_id.as_deref()).await {
+            Ok(bytes) => {
+                self.update_dims_from_png(&bytes);
+                Ok(bytes)
+            }
+            Err(wda_err) => {
+                if let Some(dev_err) = self.developer_mode_disabled_error("take screenshot").await {
+                    return Err(dev_err);
+                }
+                let detail = match coredevice_err {
+                    Some(cd) => format!("CoreDevice: {cd}; WDA fallback: {wda_err}"),
+                    None => format!("{wda_err}"),
+                };
+                Err(PhontrolError::device(
+                    "screenshot_failed",
+                    format!("iOS screenshot failed ({detail})"),
+                ))
+            }
+        }
     }
 
     fn update_dims_from_png(&mut self, png: &[u8]) {
@@ -345,35 +408,63 @@ impl CoreDeviceSession {
         };
 
         // Path A: iOS 27+ remoteAXService over CoreDevice tunnel (zero WDA!)
-        if self.is_ios27_plus() && self.ensure_tunnel().await.is_ok() {
-            if self.rax.is_none() {
-                let adapter = self.adapter.as_mut().unwrap();
-                let handshake = self.handshake.as_ref().unwrap();
-                if let Some(svc) = handshake.services.get(RAX_SERVICE_NAME)
-                    && let Ok(stream) = adapter.connect(svc.port).await
-                    && let Ok(sess) = RaxSession::connect(Box::new(stream), 5.0).await
-                {
-                    self.rax = Some(sess);
+        let mut coredevice_err: Option<String> = None;
+        if self.is_ios27_plus() {
+            match self.ensure_tunnel().await {
+                Ok(()) => {
+                    if self.rax.is_none() {
+                        let adapter = self.adapter.as_mut().unwrap();
+                        let handshake = self.handshake.as_ref().unwrap();
+                        match handshake.services.get(RAX_SERVICE_NAME) {
+                            Some(svc) => match adapter.connect(svc.port).await {
+                                Ok(stream) => {
+                                    match RaxSession::connect(Box::new(stream), 5.0).await {
+                                        Ok(sess) => self.rax = Some(sess),
+                                        Err(e) => {
+                                            coredevice_err = Some(format!(
+                                                "remoteAXService handshake failed: {e}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    coredevice_err =
+                                        Some(format!("remoteAXService connect failed: {e}"));
+                                }
+                            },
+                            None => {
+                                coredevice_err = Some(
+                                    "remoteAXService not advertised in RSD (Developer Disk Image may not be mounted)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ref mut rax) = self.rax {
+                        match rax
+                            .walk_elements(scale_x, scale_y, self.screen_w, self.screen_h)
+                            .await
+                        {
+                            Ok((els, pid)) => {
+                                let bundle =
+                                    self.resolve_bundle_for_pid(pid).await.unwrap_or_default();
+                                return Ok((
+                                    els,
+                                    bundle,
+                                    self.screen_w,
+                                    self.screen_h,
+                                    "remote_ax".to_string(),
+                                ));
+                            }
+                            Err(e) => {
+                                coredevice_err = Some(format!("remoteAXService walk failed: {e}"));
+                                self.rax = None;
+                            }
+                        }
+                    }
                 }
-            }
-            if let Some(ref mut rax) = self.rax {
-                match rax
-                    .walk_elements(scale_x, scale_y, self.screen_w, self.screen_h)
-                    .await
-                {
-                    Ok((els, pid)) => {
-                        let bundle = self.resolve_bundle_for_pid(pid).await.unwrap_or_default();
-                        return Ok((
-                            els,
-                            bundle,
-                            self.screen_w,
-                            self.screen_h,
-                            "remote_ax".to_string(),
-                        ));
-                    }
-                    Err(_) => {
-                        self.rax = None;
-                    }
+                Err(e) => {
+                    coredevice_err = Some(e.message);
                 }
             }
         }
@@ -393,14 +484,24 @@ impl CoreDeviceSession {
                 self.points_h = ph;
             }
         }
-        let xml = wda.source(self.wda_session_id.as_deref()).await.map_err(|e| {
-            PhontrolError::device(
-                "ios_tree_unavailable",
-                format!(
-                    "Unable to read iOS UI tree via remoteAXService or WDA: {e}. On iOS 17–26, start WebDriverAgent on the device; on iOS 27+, enable Developer Mode and mount Developer Disk Image."
-                ),
-            )
-        })?;
+        let xml = match wda.source(self.wda_session_id.as_deref()).await {
+            Ok(xml) => xml,
+            Err(wda_err) => {
+                if let Some(dev_err) = self.developer_mode_disabled_error("read UI tree").await {
+                    return Err(dev_err);
+                }
+                let detail = match coredevice_err {
+                    Some(cd) => format!("CoreDevice: {cd}; WDA fallback: {wda_err}"),
+                    None => format!("WDA: {wda_err}"),
+                };
+                return Err(PhontrolError::device(
+                    "ios_tree_unavailable",
+                    format!(
+                        "Unable to read iOS UI tree ({detail}). On iOS 17–26, start WebDriverAgent on the device; on iOS 27+, enable Developer Mode and mount Developer Disk Image."
+                    ),
+                ));
+            }
+        };
         let sx = if self.points_w > 0 {
             self.screen_w as f64 / self.points_w as f64
         } else {

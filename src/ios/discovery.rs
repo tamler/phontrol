@@ -69,6 +69,7 @@ async fn list_physical_ios_devices_async(
             battery_pct: None,
             locked: None,
             lock_known: false,
+            developer_mode: None,
             device_key: compute_ios_device_key(&udid, DevicePlatform::Ios),
             backend_hint: "auto".to_string(),
         };
@@ -143,6 +144,29 @@ async fn list_physical_ios_devices_async(
                     {
                         info.wifi_ip = Some(s.to_string());
                     }
+                    if let Ok(Ok(v)) = tokio::time::timeout(
+                        probe_dur,
+                        lc.get_value(
+                            Some("DeveloperModeStatus"),
+                            Some("com.apple.security.mac.amfi"),
+                        ),
+                    )
+                    .await
+                        && let Some(b) = v.as_boolean()
+                    {
+                        info.developer_mode = Some(b);
+                    }
+                }
+                if info.developer_mode.is_none()
+                    && let Ok(Ok(mut amfi)) = tokio::time::timeout(
+                        probe_dur,
+                        idevice::amfi::AmfiClient::connect(&provider),
+                    )
+                    .await
+                    && let Ok(Ok(b)) =
+                        tokio::time::timeout(probe_dur, amfi.get_developer_mode_status()).await
+                {
+                    info.developer_mode = Some(b);
                 }
             }
         }
@@ -230,6 +254,7 @@ pub fn parse_simctl_devices_json(raw: &str, include_shutdown: bool) -> Vec<IosDe
                 battery_pct: None,
                 locked: Some(false),
                 lock_known: is_booted,
+                developer_mode: Some(true),
                 device_key: compute_ios_device_key(udid, DevicePlatform::IosSim),
                 backend_hint: ios_backend_hint(&os_version, DevicePlatform::IosSim),
             });

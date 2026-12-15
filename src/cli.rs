@@ -2176,8 +2176,13 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                                     .as_str()
                                     .map(|ip| format!(" wifi={ip}"))
                                     .unwrap_or_default();
+                                let dev_mode = if d["developer_mode"].as_bool() == Some(false) {
+                                    " dev_mode=off"
+                                } else {
+                                    ""
+                                };
                                 format!(
-                                    "{ser}\t{st}{plat_tag}{alias_str}{model_str}{hw}{ver}{bat}{wifi}{ts}"
+                                    "{ser}\t{st}{plat_tag}{alias_str}{model_str}{hw}{ver}{bat}{wifi}{ts}{dev_mode}"
                                 )
                             } else {
                                 format!("{ser}\t{st}{plat_tag}{alias_str}{model_str}")

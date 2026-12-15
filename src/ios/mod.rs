@@ -54,6 +54,7 @@ pub struct IosDeviceInfo {
     pub battery_pct: Option<i64>,
     pub locked: Option<bool>,
     pub lock_known: bool,
+    pub developer_mode: Option<bool>,
     pub device_key: String,
     pub backend_hint: String,
 }

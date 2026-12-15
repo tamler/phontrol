@@ -730,6 +730,7 @@ fn ios_info_to_json(d: &IosDeviceInfo, details: bool, matched_aliases: &[String]
             "battery_pct": d.battery_pct,
             "locked": d.locked,
             "lock_known": d.lock_known,
+            "developer_mode": d.developer_mode,
             "aliases": matched_aliases,
         })
     } else {

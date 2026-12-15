@@ -278,7 +278,7 @@ pub fn run_doctor_with_state_dir(serial_flag: Option<&str>, state_dir: &Path) ->
         }
     }
 
-    let (mux_ok, sim_ok, ios_devs) = list_all_ios_devices(false, 4.0);
+    let (mux_ok, sim_ok, ios_devs) = list_all_ios_devices(true, 4.0);
     let phys_ios: Vec<_> = ios_devs
         .iter()
         .filter(|d| d.platform == DevicePlatform::Ios)
@@ -304,6 +304,24 @@ pub fn run_doctor_with_state_dir(serial_flag: Option<&str>, state_dir: &Path) ->
             format!("{} iOS device(s): {}", phys_ios.len(), names.join(", "))
         };
         add("ios_usbmuxd", "pass", detail);
+        for d in &phys_ios {
+            match d.developer_mode {
+                Some(true) => add(
+                    "ios_developer_mode",
+                    "pass",
+                    format!("{} Developer Mode enabled", d.udid),
+                ),
+                Some(false) => add(
+                    "ios_developer_mode",
+                    "warn",
+                    format!(
+                        "{} Developer Mode is OFF — enable Settings -> Privacy & Security -> Developer Mode (requires reboot) for UI tree, screenshots, and touch control",
+                        d.udid
+                    ),
+                ),
+                None => {}
+            }
+        }
     } else if cfg!(feature = "ios") {
         add(
             "ios_usbmuxd",
