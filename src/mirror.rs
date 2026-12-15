@@ -240,7 +240,8 @@ async function pollState() {
     modeEl.textContent = interactive ? (isStale ? '(stale)' : '(interactive)') : '(read-only)';
     const plat = st.platform ? `[${st.platform}] ` : '';
     const tx = st.transport ? ` · ${st.transport}` : '';
-    info.textContent = `${plat}${st.serial} · ${devW}x${devH} · ${st.app_pkg || 'idle'} · ${st.fps.toFixed(1)} fps${tx}${isStale ? ' · STALE' : ''}`;
+    const privTag = st.privacy_blank ? ` · PRIVACY${st.privacy_label ? ' (' + st.privacy_label + ')' : ''}` : '';
+    info.textContent = `${plat}${st.serial} · ${devW}x${devH} · ${st.app_pkg || 'idle'} · ${st.fps.toFixed(1)} fps${tx}${privTag}${isStale ? ' · STALE' : ''}`;
     svg.setAttribute('viewBox', `0 0 ${devW} ${devH}`);
 
     let html = '';
@@ -358,6 +359,67 @@ struct SharedMirrorState {
     transport: String,
     last_frame_at: Option<Instant>,
     last_healthy_at: Option<Instant>,
+    privacy_blank: bool,
+    privacy_label: String,
+    privacy_jpeg: Vec<u8>,
+}
+
+impl SharedMirrorState {
+    fn active_jpeg(&self) -> (&[u8], bool) {
+        if self.privacy_blank {
+            (&self.privacy_jpeg, true)
+        } else {
+            (&self.jpeg, false)
+        }
+    }
+}
+
+fn render_privacy_jpeg(width: u32, height: u32, quality: u8) -> Vec<u8> {
+    let w = if width > 0 {
+        width.clamp(160, 720)
+    } else {
+        360
+    };
+    let h = if height > 0 {
+        height.clamp(240, 1280)
+    } else {
+        780
+    };
+    let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([11, 17, 32]));
+    let cx = w / 2;
+    let cy = h / 2;
+    let bw = (w / 3).max(48);
+    let bh = (bw * 3 / 4).max(36);
+    let x0 = cx.saturating_sub(bw / 2);
+    let y0 = cy.saturating_sub(bh / 4);
+    for y in y0..(y0 + bh).min(h) {
+        for x in x0..(x0 + bw).min(w) {
+            let border = x < x0 + 3 || x + 3 >= x0 + bw || y < y0 + 3 || y + 3 >= y0 + bh;
+            let px = if border {
+                image::Rgb([245, 158, 11])
+            } else {
+                image::Rgb([30, 41, 59])
+            };
+            img.put_pixel(x, y, px);
+        }
+    }
+    let sr = (bw / 3).max(14);
+    let scy = y0 as i32;
+    let cxi = cx as i32;
+    for dy in 0..=(sr as i32) {
+        for dx in -(sr as i32)..=(sr as i32) {
+            let px_x = cxi + dx;
+            let px_y = scy - dy;
+            if px_x < 0 || px_y < 0 || px_x >= w as i32 || px_y >= h as i32 {
+                continue;
+            }
+            let dist = (((dx * dx) + (dy * dy)) as f64).sqrt();
+            if (dist - sr as f64).abs() <= 2.5 {
+                img.put_pixel(px_x as u32, px_y as u32, image::Rgb([245, 158, 11]));
+            }
+        }
+    }
+    encode_jpeg(&DynamicImage::ImageRgb8(img), quality.clamp(40, 85)).unwrap_or_default()
 }
 
 /// Platform-agnostic live mirror backend (Android ADB / physical iPhone CoreDevice / iOS Simulator).
@@ -774,6 +836,8 @@ pub struct MirrorConfig {
     pub interactive: bool,
     pub allow_remote: bool,
     pub duration_sec: Option<f64>,
+    /// Emit a single machine-readable JSON readiness line to stdout immediately upon binding.
+    pub emit_ready_json: bool,
 }
 
 fn generate_control_token() -> String {
@@ -1184,6 +1248,7 @@ struct MirrorContext<B: MirrorBackend> {
     actual_port: u16,
     loopback_only: bool,
     interactive: bool,
+    quality: u8,
     control_token: String,
 }
 
@@ -1194,21 +1259,13 @@ impl Drop for AtomicDecrement {
     }
 }
 
-fn validate_interactive_post<B: MirrorBackend>(
+/// Shared security gate for token-authenticated POST endpoints (works for both browser requests
+/// with same-origin `Origin` and native HTTP clients that omit `Origin`).
+fn validate_token_post<B: MirrorBackend>(
     req: &ParsedHttpRequest,
     ctx: &MirrorContext<B>,
     stream: &mut TcpStream,
-) -> Option<(u32, u32, Value)> {
-    if !ctx.interactive {
-        write_http_response(
-            stream,
-            "403 Forbidden",
-            "application/json",
-            "",
-            br#"{"ok":false,"error":"mirror is read-only"}"#,
-        );
-        return None;
-    }
+) -> Option<Value> {
     if req.token != ctx.control_token {
         write_http_response(
             stream,
@@ -1245,6 +1302,35 @@ fn validate_interactive_post<B: MirrorBackend>(
         );
         return None;
     }
+    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+        write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "",
+            br#"{"ok":false,"error":"invalid json body"}"#,
+        );
+        return None;
+    };
+    Some(v)
+}
+
+fn validate_interactive_post<B: MirrorBackend>(
+    req: &ParsedHttpRequest,
+    ctx: &MirrorContext<B>,
+    stream: &mut TcpStream,
+) -> Option<(u32, u32, Value)> {
+    if !ctx.interactive {
+        write_http_response(
+            stream,
+            "403 Forbidden",
+            "application/json",
+            "",
+            br#"{"ok":false,"error":"mirror is read-only"}"#,
+        );
+        return None;
+    }
+    let v = validate_token_post(req, ctx, stream)?;
     let (dw, dh, stale) = ctx
         .shared
         .read()
@@ -1265,16 +1351,6 @@ fn validate_interactive_post<B: MirrorBackend>(
         );
         return None;
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        write_http_response(
-            stream,
-            "400 Bad Request",
-            "application/json",
-            "",
-            br#"{"ok":false,"error":"invalid json body"}"#,
-        );
-        return None;
-    };
     Some((dw, dh, v))
 }
 
@@ -1347,11 +1423,14 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
             );
         }
         ("GET", "/frame.jpg") => {
-            let jpeg = ctx
+            let (jpeg, seq, blanked) = ctx
                 .shared
                 .read()
                 .ok()
-                .map(|s| s.jpeg.clone())
+                .map(|s| {
+                    let (bytes, b) = s.active_jpeg();
+                    (bytes.to_vec(), s.seq, b)
+                })
                 .unwrap_or_default();
             if jpeg.is_empty() {
                 write_http_response(
@@ -1363,10 +1442,26 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                 );
                 return;
             }
-            write_http_response(&mut stream, "200 OK", "image/jpeg", "", &jpeg);
+            let extra = if blanked {
+                format!("X-Frame-Seq: {seq}\r\nX-Privacy-Blanked: 1\r\n")
+            } else {
+                format!("X-Frame-Seq: {seq}\r\n")
+            };
+            write_http_response(&mut stream, "200 OK", "image/jpeg", &extra, &jpeg);
         }
         ("GET", "/state.json") => {
-            let (seq, dw, dh, app, fps, transport, frame_age_ms, stale) = ctx
+            let (
+                seq,
+                dw,
+                dh,
+                app,
+                fps,
+                transport,
+                frame_age_ms,
+                stale,
+                privacy_blank,
+                privacy_label,
+            ) = ctx
                 .shared
                 .read()
                 .ok()
@@ -1384,42 +1479,63 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                         s.transport.clone(),
                         age.map(|a| (a * 1000.0).round() as u64),
                         stale,
+                        s.privacy_blank,
+                        s.privacy_label.clone(),
                     )
                 })
-                .unwrap_or((0, 0, 0, String::new(), 0.0, String::new(), None, true));
+                .unwrap_or((
+                    0,
+                    0,
+                    0,
+                    String::new(),
+                    0.0,
+                    String::new(),
+                    None,
+                    true,
+                    false,
+                    String::new(),
+                ));
 
             // Strictly non-mutating read of refs.json, filtered to latest generation + current app.
-            let refs: Vec<Value> = ctx
-                .store
-                .peek_refs_readonly()
-                .map(|st| {
-                    let mut items: Vec<(String, &crate::state::RefDetail)> = st
-                        .ref_details
-                        .iter()
-                        .filter(|(_, d)| {
-                            d.epoch == st.epoch
-                                && d.generation == st.generation
-                                && (app.is_empty() || d.app_pkg.is_empty() || d.app_pkg == app)
-                        })
-                        .map(|(k, d)| (k.clone(), d))
-                        .collect();
-                    items.sort_by(|a, b| a.0.cmp(&b.0));
-                    items
-                        .into_iter()
-                        .take(80)
-                        .map(|(k, d)| {
-                            json!({
-                                "ref": k,
-                                "role": d.role,
-                                "label": d.label,
-                                "bounds": { "x": d.bounds.x, "y": d.bounds.y, "w": d.bounds.w, "h": d.bounds.h },
+            // Suppressed while privacy blanking is active so sensitive field labels aren't leaked.
+            let refs: Vec<Value> = if privacy_blank {
+                Vec::new()
+            } else {
+                ctx.store
+                    .peek_refs_readonly()
+                    .map(|st| {
+                        let mut items: Vec<(String, &crate::state::RefDetail)> = st
+                            .ref_details
+                            .iter()
+                            .filter(|(_, d)| {
+                                d.epoch == st.epoch
+                                    && d.generation == st.generation
+                                    && (app.is_empty() || d.app_pkg.is_empty() || d.app_pkg == app)
                             })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+                            .map(|(k, d)| (k.clone(), d))
+                            .collect();
+                        items.sort_by(|a, b| a.0.cmp(&b.0));
+                        items
+                            .into_iter()
+                            .take(80)
+                            .map(|(k, d)| {
+                                json!({
+                                    "ref": k,
+                                    "role": d.role,
+                                    "label": d.label,
+                                    "bounds": { "x": d.bounds.x, "y": d.bounds.y, "w": d.bounds.w, "h": d.bounds.h },
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
 
-            let events = ctx.store.load_ui_events();
+            let events = if privacy_blank {
+                Vec::new()
+            } else {
+                ctx.store.load_ui_events()
+            };
             let payload = json!({
                 "serial": ctx.backend.serial(),
                 "platform": ctx.backend.platform(),
@@ -1433,6 +1549,8 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                 "stale": stale,
                 "active_streams": ctx.streams.count(),
                 "interactive": ctx.interactive,
+                "privacy_blank": privacy_blank,
+                "privacy_label": privacy_label,
                 "refs": refs,
                 "events": events,
             })
@@ -1465,8 +1583,9 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                 let keepalive_due =
                     last_seq > 0 && last_sent.elapsed().as_secs_f64() >= STREAM_KEEPALIVE_SECS;
                 let maybe = ctx.shared.read().ok().and_then(|s| {
-                    if !s.jpeg.is_empty() && (s.seq != last_seq || keepalive_due) {
-                        Some((s.seq, s.jpeg.clone()))
+                    let (bytes, _) = s.active_jpeg();
+                    if !bytes.is_empty() && (s.seq != last_seq || keepalive_due) {
+                        Some((s.seq, bytes.to_vec()))
                     } else {
                         None
                     }
@@ -1732,6 +1851,81 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                 }
             }
         }
+        ("POST", "/privacy") => {
+            let Some(v) = validate_token_post(&req, &ctx, &mut stream) else {
+                return;
+            };
+            let Some(blank) = v["blank"].as_bool() else {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    br#"{"ok":false,"error":"missing boolean `blank` field"}"#,
+                );
+                return;
+            };
+            let raw_label = v["label"].as_str().unwrap_or("");
+            let clean_label: String = raw_label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let label = if blank && clean_label.is_empty() {
+                "Privacy mode".to_string()
+            } else if blank {
+                clean_label
+            } else {
+                String::new()
+            };
+
+            let (dw, dh) = ctx
+                .shared
+                .read()
+                .map(|s| (s.device_width, s.device_height))
+                .unwrap_or((360, 780));
+            let shield = if blank {
+                render_privacy_jpeg(dw, dh, ctx.quality)
+            } else {
+                Vec::new()
+            };
+            let new_seq = if let Ok(mut st) = ctx.shared.write() {
+                st.privacy_blank = blank;
+                st.privacy_label = label.clone();
+                if blank {
+                    st.privacy_jpeg = shield;
+                } else {
+                    st.privacy_jpeg.clear();
+                }
+                st.seq += 1;
+                st.seq
+            } else {
+                0
+            };
+            if new_seq > 0 {
+                let (lock, cvar) = &*ctx.frame_notify;
+                if let Ok(mut g) = lock.lock() {
+                    *g = new_seq;
+                    cvar.notify_all();
+                }
+            }
+            let body = json!({
+                "ok": true,
+                "privacy_blank": blank,
+                "privacy_label": label,
+                "seq": new_seq,
+            })
+            .to_string();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "",
+                body.as_bytes(),
+            );
+        }
         _ => {
             write_http_response(&mut stream, "404 Not Found", "text/plain", "", b"not found");
         }
@@ -1846,6 +2040,23 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
             "read-only"
         }
     );
+    if cfg.emit_ready_json {
+        let ready = json!({
+            "ok": true,
+            "event": "ready",
+            "url": format!("{url}/"),
+            "stream_url": format!("{url}/stream"),
+            "state_url": format!("{url}/state.json"),
+            "frame_url": format!("{url}/frame.jpg"),
+            "privacy_url": format!("{url}/privacy"),
+            "token": control_token,
+            "serial": backend.serial(),
+            "platform": backend.platform(),
+            "interactive": cfg.interactive,
+        });
+        println!("{ready}");
+        let _ = std::io::stdout().flush();
+    }
 
     if let Some(tx) = ready_tx {
         let _ = tx.send((actual_port, control_token.clone()));
@@ -1870,6 +2081,7 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
         actual_port,
         loopback_only,
         interactive: cfg.interactive,
+        quality: cfg.quality,
         control_token,
     });
 

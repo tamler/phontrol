@@ -293,7 +293,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.11.3` (Pure Rust) |
+| Surface | Status in `v0.12.0` (Pure Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (Android + iOS `usbmuxd` + Xcode Simulator + native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (Android + iOS `usbmuxd` + `tesseract` OCR fallback) |
@@ -319,7 +319,7 @@ Global options (before subcommand): `-s/--serial <serial_udid_or_alias>`, `--pla
 | `devices [--details]` / `status` | List attached ADB devices (with optional hardware ID, OS, IPs, battery, aliases) / inspect foreground app, size, rotation, lock state |
 | `alias <set\|list\|remove>` | Map friendly local names to phones (`aliases.json`, `0600`) with hardware-serial verification across USB/Tailscale switches (custom `--state-dir` falls back to global `aliases.json` on lookup) |
 | `digest [--since-last] [--cursor C] [--peek] [--reset] [--pkg P1,P2] [--redact] [--follow --interval 15 --out PATH]` | 1-call stateful rollup of app notifications, new SMS, call state, and health alerts (+ zero-token JSONL watcher) |
-| `mirror [--bind 127.0.0.1] [--port 8787] [--fps 4..30] [--grid] [--interactive] [--allow-remote]` | Cross-platform live loopback MJPEG browser viewer (Android H.264/poll + iOS + Simulator) with `[ref]` overlays, coordinates, drag/wheel-to-swipe, inline keyboard typing, nav keys, and `/tap`, `/swipe`, `/key`, `/type` |
+| `mirror [--bind 127.0.0.1] [--port 8787] [--fps 4..30] [--grid] [--interactive] [--allow-remote] [--json]` | Cross-platform live loopback MJPEG + `/frame.jpg` (`X-Frame-Seq`) viewer & headless native-client server (Android H.264/poll + iOS + Simulator) with immediate `--json` readiness line (`token` + URLs), `[ref]` overlays, drag/wheel-to-swipe, typing, `/tap`, `/swipe`, `/key`, `/type`, and source-level `POST /privacy` blanking |
 | `screen [-i\|--interactive] [--diff] [--session S] [--ocr\|--ocr-auto] [--max-elements N\|--all] [--shot PATH]` | Compact UI tree (`[epoch.n]`) + interactive-only filter + optional OCR + delta diffs |
 | `tap <ref\|x,y> [--long MS] [--double] [--verify/--no-verify] [--strict-bounds] [--after]` | Tap or long-press verified ref or coordinates (+ optional inline post-action diff) |
 | `hold <ref\|x,y> [--ms 1000] [--verify/--no-verify] [--after]` | Dedicated press-and-hold gesture (+ optional inline post-action diff) |

@@ -1678,6 +1678,7 @@ fn test_v050_mirror_fleet_and_mcp() {
             interactive: false,
             allow_remote: false,
             duration_sec: Some(0.5),
+            emit_ready_json: false,
         },
     )
     .unwrap_err();
@@ -1697,6 +1698,7 @@ fn test_v050_mirror_fleet_and_mcp() {
         interactive: true,
         allow_remote: false,
         duration_sec: Some(3.0),
+        emit_ready_json: false,
     };
     let srv = std::thread::spawn(move || {
         run_mirror_on_listener(mock, dev, store, cfg, listener, Some(ready_tx))
@@ -4392,6 +4394,7 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
             interactive: true,
             allow_remote: false,
             duration_sec: Some(0.1),
+            emit_ready_json: false,
         },
     );
     assert_eq!(bad_fps.unwrap_err().code, "invalid_fps");
@@ -4416,6 +4419,7 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
                 interactive: true,
                 allow_remote: false,
                 duration_sec: Some(2.5),
+                emit_ready_json: false,
             },
             listener,
             Some(tx),
@@ -4494,6 +4498,100 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
         held.push(open_stream(i));
     }
     drop(held);
+
+    // 3. GET /frame.jpg returns X-Frame-Seq + JPEG; POST /privacy blanks frames & /state.json
+    let http_req_bytes = |method: &str, path: &str, tok: Option<&str>, body: &str| -> Vec<u8> {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        if let Some(t) = tok {
+            req.push_str(&format!("X-Phontrol-Token: {t}\r\n"));
+        }
+        if !body.is_empty() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        out
+    };
+
+    let live_frame_resp = http_req_bytes("GET", "/frame.jpg", None, "");
+    let live_hdr_end = live_frame_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap();
+    let live_hdr = String::from_utf8_lossy(&live_frame_resp[..live_hdr_end]);
+    assert!(live_hdr.contains("200 OK"), "{live_hdr}");
+    assert!(live_hdr.contains("X-Frame-Seq:"), "{live_hdr}");
+    assert!(!live_hdr.contains("X-Privacy-Blanked"), "{live_hdr}");
+    let live_body = &live_frame_resp[live_hdr_end + 4..];
+    assert!(live_body.starts_with(&[0xFF, 0xD8]));
+
+    // Unauthorized privacy toggle rejected
+    let unauth_priv = http_req(
+        "POST",
+        "/privacy",
+        Some("wrong"),
+        r#"{"blank":true,"label":"OTP"}"#,
+    );
+    assert!(unauth_priv.contains("403 Forbidden"), "{unauth_priv}");
+
+    // Authorized native (no Origin header) privacy blanking
+    let priv_on = http_req(
+        "POST",
+        "/privacy",
+        Some(&token),
+        r#"{"blank":true,"label":"Entering 2FA"}"#,
+    );
+    assert!(priv_on.contains("200 OK"), "{priv_on}");
+    assert!(priv_on.contains(r#""privacy_blank":true"#), "{priv_on}");
+    assert!(
+        priv_on.contains(r#""privacy_label":"Entering 2FA""#),
+        "{priv_on}"
+    );
+
+    let blank_frame_resp = http_req_bytes("GET", "/frame.jpg", None, "");
+    let blank_hdr_end = blank_frame_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap();
+    let blank_hdr = String::from_utf8_lossy(&blank_frame_resp[..blank_hdr_end]);
+    assert!(blank_hdr.contains("X-Frame-Seq:"), "{blank_hdr}");
+    assert!(blank_hdr.contains("X-Privacy-Blanked: 1"), "{blank_hdr}");
+    let blank_body = &blank_frame_resp[blank_hdr_end + 4..];
+    assert!(blank_body.starts_with(&[0xFF, 0xD8]));
+    assert_ne!(blank_body, live_body);
+
+    let st_priv = http_req("GET", "/state.json", None, "");
+    assert!(st_priv.contains(r#""privacy_blank":true"#), "{st_priv}");
+    assert!(
+        st_priv.contains(r#""privacy_label":"Entering 2FA""#),
+        "{st_priv}"
+    );
+    assert!(st_priv.contains(r#""refs":[]"#), "{st_priv}");
+    assert!(st_priv.contains(r#""events":[]"#), "{st_priv}");
+
+    // Unblank restores live frames cleanly
+    let priv_off = http_req("POST", "/privacy", Some(&token), r#"{"blank":false}"#);
+    assert!(priv_off.contains("200 OK"), "{priv_off}");
+    assert!(priv_off.contains(r#""privacy_blank":false"#), "{priv_off}");
+    let restored_resp = http_req_bytes("GET", "/frame.jpg", None, "");
+    let restored_hdr = String::from_utf8_lossy(
+        &restored_resp[..restored_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap()],
+    );
+    assert!(
+        !restored_hdr.contains("X-Privacy-Blanked"),
+        "{restored_hdr}"
+    );
 
     // Unauthorized swipe rejected
     let unauth = http_req(

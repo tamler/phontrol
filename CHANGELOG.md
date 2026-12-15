@@ -2,6 +2,17 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.12.0] - 2026-12-15
+
+### Added — Headless Native-Client Mirror Protocol & Source-Level Privacy Blanking
+- **Immediate JSON readiness line (`phontrol mirror --json`):**
+  - Emits one flushed JSON readiness line to stdout as soon as the HTTP listener binds (`{"ok":true,"event":"ready","url":"...","stream_url":"...","state_url":"...","frame_url":"...","privacy_url":"...","token":"<hex>","serial":"...","platform":"...","interactive":true|false}`), eliminating HTML scraping for `CONTROL_TOKEN` and TCP startup polling for native clients (egui, Swift, Tauri, Python).
+- **Native HTTP client control & `GET /frame.jpg` `X-Frame-Seq` (`src/mirror.rs`):**
+  - `POST /tap`, `/swipe`, `/key`, `/type`, and `/privacy` accept token-authenticated requests from native HTTP clients that omit the browser `Origin` header (while still enforcing loopback `Host` and rejecting cross-origin `Origin` headers).
+  - `GET /frame.jpg` now returns `X-Frame-Seq: <n>` (and `X-Privacy-Blanked: 1` while blanked).
+- **Source-level mirror privacy blanking (`POST /privacy`):**
+  - `POST /privacy {"blank": true|false, "label": "..."}` (token-authenticated, works in both read-only and interactive modes) replaces live pixels at the source across `GET /stream` and `GET /frame.jpg` with an amber-padlock privacy shield frame, suppresses `refs`/`events` in `GET /state.json`, and exposes `privacy_blank` / `privacy_label` in `/state.json` and the built-in viewer.
+
 ## [0.11.3] - 2026-12-15
 
 ### Fixed — Mirror Stream Disconnect Reaping & Zero-503 Oldest-Client Eviction

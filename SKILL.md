@@ -55,7 +55,7 @@ Use `phontrol` to operate dedicated Android phones, iPhones, and iOS Simulators 
 ## Common Workflows
 
 - **Game testing, live mirror & rolling dashcam (Unity/Godot/Vulkan):**
-  - Open a cross-platform live viewer (Android H.264/poll, iPhone CoreDevice, iOS Simulator) with `[ref]` boxes and agent tap ripples: `phontrol mirror --port 8787 --fps 15` (loopback read-only by default; add `--interactive` for token-authenticated `/tap`, `/swipe`, `/key`, `/type`, and drag-to-swipe).
+  - Open a cross-platform live viewer / native-client mirror server (Android H.264/poll, iPhone CoreDevice, iOS Simulator) with `[ref]` boxes and agent tap ripples: `phontrol mirror --port 8787 --fps 15 --json` (emits an immediate JSON readiness line with URLs + `token`; loopback read-only by default; add `--interactive` for token-authenticated `/tap`, `/swipe`, `/key`, `/type`, drag/wheel-to-swipe; use `POST /privacy {"blank":true}` to blank live frames at the source during password/OTP entry; `GET /frame.jpg` includes `X-Frame-Seq`).
   - Capture a rolling crash dashcam (works when `gfxinfo` has 0 frames, catches Java + native crashes): `phontrol dashcam ./dash --pkg com.studio.game --buffer-secs 30 --duration 120 --stop-on-crash`.
   - Managed QA bundle: `phontrol session start ./qa-run --pkg com.studio.game --record` → run test → `phontrol session stop`.
   - Simulate conditions without root: `phontrol net offline` / `phontrol net reset`, `phontrol battery set --level 15 --unplug` / `phontrol battery reset`.

@@ -2102,6 +2102,7 @@ fn dispatch_ios_command(cli: &Cli, drv: &crate::ios::driver::IosDriver) -> Resul
                     interactive: *interactive,
                     allow_remote: *allow_remote,
                     duration_sec: *duration,
+                    emit_ready_json: as_json,
                 },
             )?;
             let msg = format!(
@@ -4393,6 +4394,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     interactive: *interactive,
                     allow_remote: *allow_remote,
                     duration_sec: *duration,
+                    emit_ready_json: as_json,
                 },
             )?;
             let msg = format!(
