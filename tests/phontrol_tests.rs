@@ -3029,8 +3029,9 @@ NotificationRecord(0x2: pkg=com.whatsapp user=UserHandle{0} id=201 tag=null)
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names.len(), 26);
+    assert_eq!(tool_names.len(), 27);
     assert!(tool_names.contains(&"phontrol_devices"));
+    assert!(tool_names.contains(&"phontrol_shade"));
     assert!(tool_names.contains(&"phontrol_digest"));
     assert!(tool_names.contains(&"phontrol_fill"));
     assert!(tool_names.contains(&"phontrol_find_text"));
@@ -4124,4 +4125,378 @@ fn test_v0100_ios_backend_parsing_axp_wda_and_simctl() {
             other => panic!("expected Dict from archived AXPTranslatorRequest, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
+    use phontrol::conditions::{net_status, parse_android_vpn_status};
+    use phontrol::mirror::{
+        MirrorBackend, MirrorConfig, read_mjpeg_frames, run_mirror_on_listener_with_backend,
+        run_mirror_server_with_backend,
+    };
+    use phontrol::state::{AliasEntry, load_aliases_with_fallback_dirs, save_aliases};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Structured VPN parsing (real Android 15 Surfshark output, disconnected, WireGuard, Tailscale)
+    let surfshark_dump = r#"VPNs:
+  0: com.surfshark.vpnclient.android
+    Active package name: com.surfshark.vpnclient.android
+    Active vpn type: 1
+    NetworkCapabilities: [ Transports: VPN Capabilities: NOT_METERED&INTERNET TransportInfo: <VpnTransportInfo{type=1, sessionId=United States - Detroit, bypassable=false}> Uids: <{0-99999}> OwnerUid: 10327]
+"#;
+    let ip_with_tun = "2: wlan0    inet 192.168.1.47/24 scope global wlan0\n54: tun0    inet 10.0.0.2/32 scope global tun0\n58: tun2    inet 10.14.0.2/16 scope global tun2\n";
+    let vpn = parse_android_vpn_status(surfshark_dump, ip_with_tun);
+    assert!(vpn.active);
+    assert_eq!(vpn.pkg.as_deref(), Some("com.surfshark.vpnclient.android"));
+    assert_eq!(vpn.session.as_deref(), Some("United States - Detroit"));
+    assert_eq!(vpn.region.as_deref(), Some("United States - Detroit"));
+    assert_eq!(vpn.interface.as_deref(), Some("tun2"));
+
+    // Disconnected VPN (no active package, no tun)
+    let disc = parse_android_vpn_status(
+        "VPNs:\n  0: [Legacy VPN]\n    Active package name: [Legacy VPN]\n",
+        "2: wlan0    inet 192.168.1.47/24 scope global wlan0\n",
+    );
+    assert!(!disc.active);
+    assert!(disc.pkg.is_none());
+    assert!(disc.interface.is_none());
+
+    // Tailscale-only interface without com.tailscale.ipn active VPN should NOT false-positive
+    let ts_only = parse_android_vpn_status(
+        "",
+        "2: wlan0    inet 192.168.1.47/24 scope global wlan0\n10: tailscale0    inet 100.64.0.5/32 scope global tailscale0\n",
+    );
+    assert!(!ts_only.active);
+
+    // WireGuard/tun VPN without package
+    let wg = parse_android_vpn_status("", "9: wg0    inet 10.7.0.2/32 scope global wg0\n");
+    assert!(wg.active);
+    assert_eq!(wg.interface.as_deref(), Some("wg0"));
+
+    // End-to-end net_status JSON shape with MockAdb
+    let mock = MockAdb::new().with_hook(move |args| {
+        if args.first().map(String::as_str) == Some("shell") {
+            let cmd = args.get(1).map(String::as_str).unwrap_or("");
+            if cmd.contains("airplane_mode_on") {
+                return Some(Ok(CmdOutput {
+                    stdout: "0\n".into(),
+                    stderr: String::new(),
+                    returncode: 0,
+                }));
+            }
+            if cmd.contains("wifi_on") || cmd.contains("mobile_data") {
+                return Some(Ok(CmdOutput {
+                    stdout: "1\n".into(),
+                    stderr: String::new(),
+                    returncode: 0,
+                }));
+            }
+            if cmd.contains("ip -o -f inet addr show") {
+                return Some(Ok(CmdOutput {
+                    stdout: ip_with_tun.into(),
+                    stderr: String::new(),
+                    returncode: 0,
+                }));
+            }
+            if cmd.contains("dumpsys vpn_management") {
+                return Some(Ok(CmdOutput {
+                    stdout: surfshark_dump.into(),
+                    stderr: String::new(),
+                    returncode: 0,
+                }));
+            }
+        }
+        None
+    });
+    let ns = net_status(&mock, "SER1", 5.0).unwrap();
+    assert_eq!(ns["wifi_ip"], "192.168.1.47");
+    assert_eq!(ns["vpn_active"], true);
+    assert_eq!(ns["vpn_pkg"], "com.surfshark.vpnclient.android");
+    assert_eq!(ns["vpn_session"], "United States - Detroit");
+    assert_eq!(ns["vpn_region"], "United States - Detroit");
+    assert_eq!(ns["vpn_interface"], "tun2");
+
+    // 2. Global aliases.json fallback when custom --state-dir doesn't define the alias
+    let tmp_global = tempfile::tempdir().unwrap();
+    let tmp_custom = tempfile::tempdir().unwrap();
+    let mut global_map = std::collections::BTreeMap::new();
+    global_map.insert(
+        "shoe".to_string(),
+        AliasEntry {
+            serial: "SER_GLOBAL".to_string(),
+            hardware_serial: "HW_GLOBAL".to_string(),
+            device_key: "hw_global".to_string(),
+            updated_at: 1.0,
+        },
+    );
+    global_map.insert(
+        "shared".to_string(),
+        AliasEntry {
+            serial: "SER_FROM_GLOBAL".to_string(),
+            hardware_serial: String::new(),
+            device_key: String::new(),
+            updated_at: 1.0,
+        },
+    );
+    save_aliases(tmp_global.path(), &global_map).unwrap();
+
+    let mut custom_map = std::collections::BTreeMap::new();
+    custom_map.insert(
+        "shared".to_string(),
+        AliasEntry {
+            serial: "SER_FROM_CUSTOM".to_string(),
+            hardware_serial: String::new(),
+            device_key: String::new(),
+            updated_at: 2.0,
+        },
+    );
+    save_aliases(tmp_custom.path(), &custom_map).unwrap();
+
+    let merged =
+        load_aliases_with_fallback_dirs(tmp_custom.path(), &[tmp_global.path().to_path_buf()])
+            .unwrap();
+    assert_eq!(merged["shoe"].serial, "SER_GLOBAL");
+    // Custom state-dir always wins on conflict
+    assert_eq!(merged["shared"].serial, "SER_FROM_CUSTOM");
+
+    // 3. Notification shade primitive (Android statusbar + fallback swipe)
+    let shade_tmp = tempfile::tempdir().unwrap();
+    let shade_store = DeviceStateStore::new(shade_tmp.path().to_path_buf(), "hw_shade").unwrap();
+    let dev = ResolvedDevice {
+        serial: "SER1".into(),
+        hardware_serial: "HW1".into(),
+        hardware_id_available: true,
+        device_key: "hw_shade".into(),
+        endpoint: mock.endpoint().clone(),
+    };
+    let drv = PhoneDriver::new(&mock, dev.clone(), shade_store.clone());
+    let opened = drv.shade(true).unwrap();
+    assert_eq!(opened["action"], "open");
+    assert_eq!(opened["method"], "statusbar");
+    let closed = drv.shade(false).unwrap();
+    assert_eq!(closed["action"], "close");
+    assert_eq!(closed["method"], "statusbar");
+    let cmds: Vec<String> = mock.calls.borrow().iter().map(|a| a.join(" ")).collect();
+    assert!(
+        cmds.iter()
+            .any(|s| s.contains("statusbar") && s.contains("expand-notifications"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|s| s.contains("statusbar") && s.contains("collapse"))
+    );
+
+    // Fallback swipe when statusbar fails
+    let fb_mock = MockAdb::new().with_hook(|args| {
+        if args.first().map(String::as_str) == Some("shell")
+            && args
+                .get(1)
+                .is_some_and(|c| c.contains("cmd statusbar expand-notifications"))
+        {
+            return Some(Ok(CmdOutput {
+                stdout: "Unknown command\n".into(),
+                stderr: String::new(),
+                returncode: 0,
+            }));
+        }
+        None
+    });
+    let fb_drv = PhoneDriver::new(&fb_mock, dev, shade_store.clone());
+    let fb = fb_drv.shade(true).unwrap();
+    assert_eq!(fb["method"], "edge_swipe");
+
+    // 4. MJPEG SOI/EOI stream parser & cross-platform MirrorBackend (/tap, /swipe, /key, /type)
+    let fake_stream: Vec<u8> = vec![
+        0x00, 0x11, // leading noise
+        0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9, // frame 1
+        0xFF, 0xD8, 0xCC, 0xDD, 0xEE, 0xFF, 0xD9, // frame 2
+    ];
+    let stop_flag = AtomicBool::new(false);
+    let mut parsed_frames = Vec::new();
+    let n_frames = read_mjpeg_frames(&fake_stream[..], &stop_flag, |f| parsed_frames.push(f));
+    assert_eq!(n_frames, 2);
+    assert_eq!(parsed_frames[0], vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+    assert_eq!(
+        parsed_frames[1],
+        vec![0xFF, 0xD8, 0xCC, 0xDD, 0xEE, 0xFF, 0xD9]
+    );
+
+    struct MockIosMirrorBackend {
+        actions: Arc<Mutex<Vec<String>>>,
+    }
+    impl MirrorBackend for MockIosMirrorBackend {
+        fn serial(&self) -> &str {
+            "IOS-UDID-TEST"
+        }
+        fn platform(&self) -> &str {
+            "ios"
+        }
+        fn capture_frame(&self) -> phontrol::errors::Result<image::DynamicImage> {
+            Ok(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                200,
+                400,
+                image::Rgb([40, 80, 120]),
+            )))
+        }
+        fn current_app_pkg(&self) -> Option<String> {
+            Some("com.apple.Preferences".into())
+        }
+        fn tap(&self, x: i32, y: i32) -> phontrol::errors::Result<()> {
+            self.actions.lock().unwrap().push(format!("tap:{x},{y}"));
+            Ok(())
+        }
+        fn swipe(
+            &self,
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            duration_ms: u32,
+        ) -> phontrol::errors::Result<()> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("swipe:{x1},{y1}->{x2},{y2}@{duration_ms}"));
+            Ok(())
+        }
+        fn key(&self, key: &str) -> phontrol::errors::Result<()> {
+            self.actions.lock().unwrap().push(format!("key:{key}"));
+            Ok(())
+        }
+        fn type_text(&self, text: &str, enter: bool) -> phontrol::errors::Result<()> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("type:{text}:{enter}"));
+            Ok(())
+        }
+    }
+
+    // fps=31 rejected, fps=30 accepted
+    let bad_fps = run_mirror_server_with_backend(
+        MockIosMirrorBackend {
+            actions: Arc::new(Mutex::new(Vec::new())),
+        },
+        shade_store.clone(),
+        MirrorConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            fps: 31,
+            max_dim: 400,
+            quality: 75,
+            grid: false,
+            grid_step: 200,
+            interactive: true,
+            allow_remote: false,
+            duration_sec: Some(0.1),
+        },
+    );
+    assert_eq!(bad_fps.unwrap_err().code, "invalid_fps");
+
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mirror_store = shade_store.clone();
+    let actions_c = actions.clone();
+    let handle = std::thread::spawn(move || {
+        run_mirror_on_listener_with_backend(
+            MockIosMirrorBackend { actions: actions_c },
+            mirror_store,
+            MirrorConfig {
+                bind: "127.0.0.1".into(),
+                port: 0,
+                fps: 30,
+                max_dim: 400,
+                quality: 75,
+                grid: false,
+                grid_step: 200,
+                interactive: true,
+                allow_remote: false,
+                duration_sec: Some(1.5),
+            },
+            listener,
+            Some(tx),
+        )
+    });
+
+    let (port, token) = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    let http_req = |method: &str, path: &str, tok: Option<&str>, body: &str| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        if let Some(t) = tok {
+            req.push_str(&format!("X-Phontrol-Token: {t}\r\n"));
+        }
+        if !body.is_empty() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+
+    let state_resp = http_req("GET", "/state.json", None, "");
+    assert!(state_resp.contains("200 OK"), "{state_resp}");
+    assert!(state_resp.contains(r#""platform":"ios""#), "{state_resp}");
+    assert!(state_resp.contains(r#""transport":"poll""#), "{state_resp}");
+
+    // Unauthorized swipe rejected
+    let unauth = http_req(
+        "POST",
+        "/swipe",
+        Some("wrong"),
+        r#"{"x1":10,"y1":10,"x2":50,"y2":50}"#,
+    );
+    assert!(unauth.contains("403 Forbidden"), "{unauth}");
+
+    // Out-of-bounds swipe rejected
+    let oob = http_req(
+        "POST",
+        "/swipe",
+        Some(&token),
+        r#"{"x1":10,"y1":10,"x2":999,"y2":50}"#,
+    );
+    assert!(oob.contains("400 Bad Request"), "{oob}");
+
+    // Authorized /tap, /swipe, /key, /type all work on iOS backend
+    assert!(http_req("POST", "/tap", Some(&token), r#"{"x":20,"y":30}"#).contains("200 OK"));
+    assert!(
+        http_req(
+            "POST",
+            "/swipe",
+            Some(&token),
+            r#"{"x1":10,"y1":20,"x2":100,"y2":200,"duration_ms":180}"#
+        )
+        .contains("200 OK")
+    );
+    assert!(http_req("POST", "/key", Some(&token), r#"{"key":"home"}"#).contains("200 OK"));
+    assert!(
+        http_req(
+            "POST",
+            "/type",
+            Some(&token),
+            r#"{"text":"hi","enter":true}"#
+        )
+        .contains("200 OK")
+    );
+
+    let report = handle.join().unwrap().unwrap();
+    assert_eq!(report["platform"], "ios");
+    assert!(report["frames_captured"].as_u64().unwrap_or(0) >= 1);
+    let recorded = actions.lock().unwrap().clone();
+    assert!(recorded.contains(&"tap:20,30".to_string()));
+    assert!(recorded.contains(&"swipe:10,20->100,200@180".to_string()));
+    assert!(recorded.contains(&"key:home".to_string()));
+    assert!(recorded.contains(&"type:hi:true".to_string()));
 }

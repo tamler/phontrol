@@ -38,8 +38,92 @@ pub fn is_wireless_serial(serial: &str) -> bool {
         || low.starts_with("adb-")
 }
 
-pub fn net_status(adb: &dyn AdbClient, serial: &str, timeout_sec: f64) -> Result<Value> {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VpnStatus {
+    pub active: bool,
+    pub pkg: Option<String>,
+    pub session: Option<String>,
+    pub region: Option<String>,
+    pub interface: Option<String>,
+}
+
+/// Parse Android `dumpsys vpn_management` and `ip -o -f inet addr show` output into structured VPN state.
+pub fn parse_android_vpn_status(vpn_dump: &str, ip_addr_out: &str) -> VpnStatus {
+    static PKG_RE: OnceLock<Regex> = OnceLock::new();
+    static SESSION_RE: OnceLock<Regex> = OnceLock::new();
+    let pkg_re =
+        PKG_RE.get_or_init(|| Regex::new(r"(?m)^\s*Active package name:\s*(\S+)").unwrap());
+    let session_re = SESSION_RE.get_or_init(|| Regex::new(r"sessionId=([^,}\r\n]+)").unwrap());
+
+    let raw_pkg = pkg_re
+        .captures(vpn_dump)
+        .map(|c| c[1].trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null") && s != "[Legacy");
+    // Handle "[Legacy VPN]" (split across whitespace by \S+ -> "[Legacy")
+    let pkg = raw_pkg.filter(|s| !s.starts_with('['));
+
+    let session = session_re
+        .captures(vpn_dump)
+        .map(|c| c[1].trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+
+    let has_vpn_caps =
+        vpn_dump.contains("VpnTransportInfo{") || vpn_dump.contains("Transports: VPN");
+
+    // Extract active tunnel interface (tun*, wg*, ppp*) with an IPv4 address.
+    // Prefer the highest-numbered tun/wg interface (e.g., tun2 over stale tun0).
+    let mut vpn_iface: Option<String> = None;
+    for line in ip_addr_out.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let iface = parts[1].trim_end_matches(':');
+        let is_tunnel = iface.starts_with("tun")
+            || iface.starts_with("wg")
+            || iface.starts_with("ppp")
+            || (iface == "tailscale0" && pkg.as_deref() == Some("com.tailscale.ipn"));
+        if is_tunnel && parts.contains(&"inet") {
+            vpn_iface = Some(iface.to_string());
+        }
+    }
+
+    let active = if pkg.is_some() {
+        has_vpn_caps || vpn_iface.is_some()
+    } else {
+        vpn_iface.is_some()
+    };
+
+    let region = session.clone();
+    VpnStatus {
+        active,
+        pkg: if active { pkg } else { None },
+        session: if active { session } else { None },
+        region: if active { region } else { None },
+        interface: if active { vpn_iface } else { None },
+    }
+}
+
+fn extract_wlan_ip_from_ip_addr(ip_out: &str) -> Option<String> {
     static IP_RE: OnceLock<Regex> = OnceLock::new();
+    let ip_re = IP_RE.get_or_init(|| Regex::new(r"inet\s+(\d+\.\d+\.\d+\.\d+)/").unwrap());
+    for line in ip_out.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4
+            && parts[1].trim_end_matches(':').starts_with("wlan")
+            && let Some(c) = ip_re.captures(line)
+        {
+            return Some(c[1].to_string());
+        }
+    }
+    // Fallback if caller passed output of `ip -f inet addr show wlan0` (non-oneline format).
+    if ip_out.contains("wlan") || !ip_out.contains("lo") {
+        return ip_re.captures(ip_out).map(|c| c[1].to_string());
+    }
+    None
+}
+
+pub fn net_status(adb: &dyn AdbClient, serial: &str, timeout_sec: f64) -> Result<Value> {
     let ap = adb
         .shell_args(
             serial,
@@ -67,20 +151,41 @@ pub fn net_status(adb: &dyn AdbClient, serial: &str, timeout_sec: f64) -> Result
         )?
         .trim()
         .to_string();
-    let ip_out = adb.shell_args(
-        serial,
-        &["ip", "-f", "inet", "addr", "show", "wlan0"],
-        timeout_sec,
-        false,
-    )?;
-    let ip_re = IP_RE.get_or_init(|| Regex::new(r"inet\s+(\d+\.\d+\.\d+\.\d+)/").unwrap());
-    let wifi_ip = ip_re.captures(&ip_out).map(|c| c[1].to_string());
+    let ip_all = adb
+        .shell_args(
+            serial,
+            &["ip", "-o", "-f", "inet", "addr", "show"],
+            timeout_sec,
+            false,
+        )
+        .unwrap_or_default();
+    let wifi_ip = extract_wlan_ip_from_ip_addr(&ip_all).or_else(|| {
+        let fallback = adb
+            .shell_args(
+                serial,
+                &["ip", "-f", "inet", "addr", "show", "wlan0"],
+                timeout_sec,
+                false,
+            )
+            .unwrap_or_default();
+        extract_wlan_ip_from_ip_addr(&fallback)
+    });
+    let vpn_dump = adb
+        .shell_args(serial, &["dumpsys", "vpn_management"], timeout_sec, false)
+        .unwrap_or_default();
+    let vpn = parse_android_vpn_status(&vpn_dump, &ip_all);
 
     Ok(json!({
+        "platform": "android",
         "airplane_mode": ap == "1",
         "wifi_enabled": wifi == "1" || wifi == "2",
         "mobile_data_enabled": data == "1",
         "wifi_ip": wifi_ip,
+        "vpn_active": vpn.active,
+        "vpn_pkg": vpn.pkg,
+        "vpn_session": vpn.session,
+        "vpn_region": vpn.region,
+        "vpn_interface": vpn.interface,
         "raw": { "airplane_mode_on": ap, "wifi_on": wifi, "mobile_data": data },
     }))
 }

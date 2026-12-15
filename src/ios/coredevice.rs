@@ -1090,6 +1090,89 @@ impl CoreDeviceSession {
         }))
     }
 
+    pub async fn net_status(&mut self) -> Result<Value> {
+        let mut wifi_ip: Option<String> = None;
+        if let Ok(mut mux) = UsbmuxdConnection::default().await
+            && let Ok(pair_rec) = mux.get_pair_record(&self.udid).await
+            && let Ok(mut lc) = LockdownClient::connect(&self.provider).await
+            && lc.start_session(&pair_rec).await.is_ok()
+            && let Ok(v) = lc.get_value(Some("WiFiAddress"), None).await
+            && let Some(s) = v.as_string()
+            && s.parse::<std::net::Ipv4Addr>().is_ok()
+        {
+            wifi_ip = Some(s.to_string());
+        }
+
+        let mut vpn_active = false;
+        let mut vpn_pkg: Option<String> = None;
+        let mut vpn_interface: Option<String> = None;
+        let mut interfaces: Vec<String> = Vec::new();
+
+        if self.ensure_tunnel().await.is_ok() {
+            let adapter = self.adapter.as_mut().unwrap();
+            let handshake = self.handshake.as_mut().unwrap();
+            if let Ok(mut rsc) = RemoteServerClient::connect_rsd(adapter, handshake).await
+                && let Ok(mut di) = idevice::dvt::device_info::DeviceInfoClient::new(&mut rsc).await
+                && let Ok(net_info) = di.network_information().await
+            {
+                for (k, v) in &net_info {
+                    let iface = k.trim().to_string();
+                    let label = v.as_string().unwrap_or("").trim().to_string();
+                    interfaces.push(if label.is_empty() {
+                        iface.clone()
+                    } else {
+                        format!("{iface}:{label}")
+                    });
+                    let low_k = iface.to_ascii_lowercase();
+                    let low_v = label.to_ascii_lowercase();
+                    if low_k.starts_with("ipsec")
+                        || low_k.starts_with("ppp")
+                        || low_v.contains("vpn")
+                    {
+                        vpn_active = true;
+                        vpn_interface = Some(iface);
+                    }
+                }
+            }
+            // Best-effort inspect running processes for an active NetworkExtension VPN tunnel.
+            if let Ok(mut app_svc) = AppServiceClient::connect_rsd(adapter, handshake).await
+                && let Ok(procs) = app_svc.list_processes().await
+            {
+                for p in procs {
+                    let Some(ref u) = p.executable_url else {
+                        continue;
+                    };
+                    let low = u.relative.to_ascii_lowercase();
+                    if low.contains("packet-tunnel")
+                        || low.contains("packettunnel")
+                        || low.contains("vpn") && low.contains(".appex")
+                    {
+                        vpn_active = true;
+                        if vpn_pkg.is_none() {
+                            vpn_pkg = u
+                                .relative
+                                .rsplit('/')
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "platform": "ios",
+            "wifi_ip": wifi_ip,
+            "vpn_active": vpn_active,
+            "vpn_pkg": vpn_pkg,
+            "vpn_session": Value::Null,
+            "vpn_region": Value::Null,
+            "vpn_interface": vpn_interface,
+            "interfaces": interfaces,
+        }))
+    }
+
     pub async fn shutdown(&mut self) {
         if let Some(ref mut rax) = self.rax {
             rax.close().await;

@@ -14,8 +14,8 @@ use crate::errors::{PhontrolError, Result};
 use crate::ios::discovery::list_all_ios_devices;
 use crate::ios::{DevicePlatform, IosDeviceInfo};
 use crate::state::{
-    AliasEntry, DeviceStateStore, load_aliases, lock_aliases, save_aliases, unix_secs_f64,
-    validate_alias_name, validate_target_serial,
+    AliasEntry, DeviceStateStore, load_aliases, load_aliases_with_fallback, lock_aliases,
+    save_aliases, unix_secs_f64, validate_alias_name, validate_target_serial,
 };
 
 fn classify_transport(serial: &str) -> &'static str {
@@ -170,7 +170,7 @@ pub fn resolve_device_with_aliases_mode(
         ));
     }
 
-    let aliases = load_aliases(state_dir)?;
+    let aliases = load_aliases_with_fallback(state_dir)?;
     if let Some(entry) = aliases.get(&req) {
         let mut hw_by_serial = BTreeMap::new();
         if !entry.hardware_serial.is_empty() {
@@ -593,7 +593,7 @@ pub fn list_devices_report(
     timeout_sec: f64,
 ) -> Result<Value> {
     let devs = adb.list_devices(timeout_sec)?;
-    let aliases = load_aliases(state_dir)?;
+    let aliases = load_aliases_with_fallback(state_dir)?;
     let online: Vec<&AdbDeviceInfo> = devs.iter().filter(|d| d.state == "device").collect();
     let items: Vec<Value> = if details {
         let raw_rows: Vec<Value> = devs
@@ -634,7 +634,7 @@ pub fn list_devices_report_parallel(
         return list_devices_report(adb, state_dir, false, timeout_sec);
     }
     let devs = adb.list_devices(timeout_sec)?;
-    let aliases = load_aliases(state_dir)?;
+    let aliases = load_aliases_with_fallback(state_dir)?;
     let n = devs.len();
     let raw_rows: Vec<Value> = if n <= 1 {
         devs.iter()
@@ -756,7 +756,7 @@ pub fn list_all_devices_report(
     timeout_sec: f64,
     platform_filter: Option<DevicePlatform>,
 ) -> Result<Value> {
-    let aliases = load_aliases(state_dir)?;
+    let aliases = load_aliases_with_fallback(state_dir)?;
     let mut combined: Vec<Value> = Vec::new();
     let mut adb_available = false;
 
@@ -824,7 +824,7 @@ pub fn resolve_target_device(
             .ok()
             .and_then(|s| DevicePlatform::parse(&s))
     });
-    let aliases = load_aliases(state_dir)?;
+    let aliases = load_aliases_with_fallback(state_dir)?;
     let exact_serial_only = std::env::var("PHONTROL_EXACT_SERIAL")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));

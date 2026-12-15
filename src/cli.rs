@@ -367,10 +367,15 @@ pub enum Commands {
         #[arg(value_parser = ["light", "dark", "auto"])]
         mode: String,
     },
-    /// Inspect or simulate network conditions (Wi-Fi, mobile data, offline/online).
+    /// Inspect or simulate network conditions (Wi-Fi, mobile data, VPN, offline/online).
     Net {
         #[command(subcommand)]
         sub: NetCmd,
+    },
+    /// Open or close the notification shade (Android statusbar / iOS top-edge swipe).
+    Shade {
+        #[command(subcommand)]
+        sub: ShadeCmd,
     },
     /// Inspect or mock Android battery state for QA testing (zero root).
     Battery {
@@ -910,6 +915,14 @@ pub enum ClipboardCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum ShadeCmd {
+    /// Expand the notification shade (Android `cmd statusbar expand-notifications` / iOS top-edge swipe).
+    Open,
+    /// Collapse the notification shade (Android `cmd statusbar collapse` / iOS bottom-edge swipe).
+    Close,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum NetCmd {
     Status,
     Wifi {
@@ -1337,6 +1350,10 @@ fn command_label(cmd: &Commands) -> &'static str {
             NetCmd::Offline { .. } => "net.offline",
             NetCmd::Online => "net.online",
             NetCmd::Reset => "net.reset",
+        },
+        Commands::Shade { sub } => match sub {
+            ShadeCmd::Open => "shade.open",
+            ShadeCmd::Close => "shade.close",
         },
         Commands::Battery { sub } => match sub {
             BatteryCmd::Status => "battery.status",
@@ -2010,6 +2027,87 @@ fn dispatch_ios_command(cli: &Cli, drv: &crate::ios::driver::IosDriver) -> Resul
                 "Simulated battery overrides (`battery set/reset`) are Android-only.",
             )),
         },
+        Commands::Net { sub } => match sub {
+            NetCmd::Status => {
+                let res = drv.net_status()?;
+                let vpn_str = if res["vpn_active"].as_bool() == Some(true) {
+                    if let Some(pkg) = res["vpn_pkg"]
+                        .as_str()
+                        .or_else(|| res["vpn_session"].as_str())
+                        .or_else(|| res["vpn_interface"].as_str())
+                    {
+                        format!("on({pkg})")
+                    } else {
+                        "on".to_string()
+                    }
+                } else {
+                    "off".to_string()
+                };
+                let msg = format!(
+                    "platform={} ip={} vpn={vpn_str}",
+                    res["platform"].as_str().unwrap_or("ios"),
+                    res["wifi_ip"].as_str().unwrap_or("none")
+                );
+                emit_ok(as_json, "net.status", res, &msg, Some(ser));
+                Ok(EXIT_OK)
+            }
+            _ => Err(PhontrolError::device(
+                "unsupported_on_ios",
+                "Simulated network toggles (`net wifi/data/offline/online/reset`) are Android-only; use `net status` on iOS.",
+            )),
+        },
+        Commands::Shade { sub } => {
+            let open = matches!(sub, ShadeCmd::Open);
+            let _g = drv.store.lock(lock_to)?;
+            let res = drv.shade(open)?;
+            let label = if open { "shade.open" } else { "shade.close" };
+            macro_record_step(&drv.store, json!({ "action": "shade", "open": open }))?;
+            emit_ok(
+                as_json,
+                label,
+                res,
+                if open { "shade opened" } else { "shade closed" },
+                Some(ser),
+            );
+            Ok(EXIT_OK)
+        }
+        Commands::Mirror(args) => {
+            let MirrorArgs {
+                bind,
+                port,
+                fps,
+                max_dim,
+                quality,
+                grid,
+                grid_step,
+                interactive,
+                allow_remote,
+                duration,
+            } = args.as_ref();
+            let backend = crate::mirror::IosMirrorBackend::new(drv.clone());
+            let res = crate::mirror::run_mirror_server_with_backend(
+                backend,
+                drv.store.clone(),
+                MirrorConfig {
+                    bind: bind.clone(),
+                    port: *port,
+                    fps: *fps,
+                    max_dim: *max_dim,
+                    quality: *quality,
+                    grid: *grid,
+                    grid_step: *grid_step,
+                    interactive: *interactive,
+                    allow_remote: *allow_remote,
+                    duration_sec: *duration,
+                },
+            )?;
+            let msg = format!(
+                "mirror stopped ({} frames in {}s)",
+                res["frames_captured"], res["elapsed_sec"]
+            );
+            emit_ok(as_json, "mirror", res, &msg, Some(ser));
+            Ok(EXIT_OK)
+        }
         Commands::Push { local_path, .. } => {
             let _g = drv.store.lock(lock_to)?;
             let res = drv.push_media(local_path)?;
@@ -2039,7 +2137,7 @@ fn dispatch_ios_command(cli: &Cli, drv: &crate::ios::driver::IosDriver) -> Resul
         _ => Err(PhontrolError::device(
             "unsupported_on_ios",
             format!(
-                "Command `{}` is Android-only (iOS does not expose this OS provider). Use `screen`, `tap`, `tap-text`, `find-text`, `scroll-to`, `assert`, `type`, `swipe`, `scroll`, `key`, `wait`, `shot`, `find-image`, `pixel`, `app`, `open`, `clipboard`, or `battery`.",
+                "Command `{}` is Android-only (iOS does not expose this OS provider). Use `screen`, `tap`, `tap-text`, `find-text`, `scroll-to`, `assert`, `type`, `swipe`, `scroll`, `key`, `shade`, `wait`, `shot`, `mirror`, `find-image`, `pixel`, `app`, `open`, `clipboard`, `net status`, or `battery`.",
                 command_label(&cli.command)
             ),
         )),
@@ -3790,8 +3888,24 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             NetCmd::Status => {
                 let (adb, dev, _) = make_driver(cli, 10.0)?;
                 let res = net_status(&adb, &dev.serial, 8.0)?;
+                let vpn_str = if res["vpn_active"].as_bool() == Some(true) {
+                    if let Some(pkg) = res["vpn_pkg"]
+                        .as_str()
+                        .or_else(|| res["vpn_interface"].as_str())
+                    {
+                        if let Some(region) = res["vpn_region"].as_str() {
+                            format!("on({pkg} · {region})")
+                        } else {
+                            format!("on({pkg})")
+                        }
+                    } else {
+                        "on".to_string()
+                    }
+                } else {
+                    "off".to_string()
+                };
                 let msg = format!(
-                    "wifi={} data={} airplane={} ip={}",
+                    "wifi={} data={} airplane={} ip={} vpn={vpn_str}",
                     if res["wifi_enabled"].as_bool() == Some(true) {
                         "on"
                     } else {
@@ -3885,6 +3999,23 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 Ok(EXIT_OK)
             }
         },
+        Commands::Shade { sub } => {
+            let open = matches!(sub, ShadeCmd::Open);
+            let (adb, dev, store) = make_driver(cli, 10.0)?;
+            let drv = PhoneDriver::new(&adb, dev.clone(), store.clone());
+            let _g = store.lock(lock_to)?;
+            let res = drv.shade(open)?;
+            let label = if open { "shade.open" } else { "shade.close" };
+            macro_record_step(&store, json!({ "action": "shade", "open": open }))?;
+            emit_ok(
+                as_json,
+                label,
+                res,
+                if open { "shade opened" } else { "shade closed" },
+                Some(&dev.serial),
+            );
+            Ok(EXIT_OK)
+        }
         Commands::Battery { sub } => match sub {
             BatteryCmd::Status => {
                 let (adb, dev, _) = make_driver(cli, 10.0)?;

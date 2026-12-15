@@ -2,6 +2,21 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.11.0] - 2026-12-15
+
+### Added — Layer-1 Parity: Structured VPN State, Global Alias Fallback, Shade Primitive & Cross-Platform High-FPS Mirror
+- **Structured VPN state in `phontrol net status` (`src/conditions.rs`, `src/ios/coredevice.rs`, `src/ios/driver.rs`):**
+  - Android `net status` now parses `dumpsys vpn_management` + `ip -o -f inet addr show` and emits `vpn_active`, `vpn_pkg`, `vpn_session`, `vpn_region`, and `vpn_interface` (while avoiding Tailscale-only false positives).
+  - iOS (`CoreDevice` / `DeviceInfoClient::network_information()` + running NetworkExtension check) and macOS iOS Simulator (`scutil --nc list`) now support `phontrol net status` directly with the same structured VPN fields.
+- **Global `aliases.json` fallback for custom `--state-dir` (`src/state.rs`, `src/devices.rs`):**
+  - When `-s <alias> --state-dir <custom_dir>` is passed and `<custom_dir>/aliases.json` does not define `<alias>`, resolution and `devices --details` now fall back to the default global `aliases.json` (custom `--state-dir` entries always take precedence on conflict; disable with `PHONTROL_NO_GLOBAL_ALIASES=1`; `alias set`/`remove` continue writing strictly to `--state-dir`).
+- **Notification shade primitive (`phontrol shade open|close` + MCP `phontrol_shade`):**
+  - First-class `shade open` / `shade close` wrapping `cmd statusbar expand-notifications` / `collapse` on Android (with edge-swipe fallback) and top/bottom edge swipes on iOS & Simulator. Added matching `phontrol_shade` tool (27th MCP tool) and fixed iOS `phontrol_key` MCP parameter mapping.
+- **Cross-platform high-FPS `phontrol mirror` (`src/mirror.rs`, `src/cli.rs`):**
+  - Generalized `mirror` behind `MirrorBackend` supporting Android, physical iPhone (CoreDevice/WDA), and iOS Simulator (`ios-sim`), with zero-lag `Condvar` `/stream` frame delivery and `--fps` raised to `1..=30`.
+  - Added hardware-accelerated Android `screenrecord --output-format=h264 | ffmpeg` MJPEG streaming (`transport: "h264"`) with automatic seamless fallback to `screencap -p` polling (`transport: "poll"`).
+  - Added token-authenticated interactive `POST /swipe`, `POST /key`, and `POST /type` routes alongside `POST /tap`, plus drag-to-swipe and Back/Home/Recents controls in the built-in browser viewer.
+
 ## [0.10.1] - 2026-12-15
 
 ### Fixed & Improved

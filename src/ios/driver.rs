@@ -25,6 +25,7 @@ use crate::vision::{draw_annotations, draw_grid_overlay, find_template_in_image,
 
 /// Unified high-level driver for both physical iPhones (iOS 27+ CoreDevice /
 /// iOS 17–26 WDA via warm daemon) and macOS iOS Simulators (`simctl` + optional WDA).
+#[derive(Clone)]
 pub struct IosDriver {
     pub info: IosDeviceInfo,
     pub store: DeviceStateStore,
@@ -1021,5 +1022,80 @@ impl IosDriver {
             DevicePlatform::Ios => self.call_daemon("battery", &json!({}), 15.0),
             DevicePlatform::Android => unreachable!(),
         }
+    }
+
+    pub fn net_status(&self) -> Result<Value> {
+        match self.info.platform {
+            DevicePlatform::IosSim => {
+                // Simulator shares the macOS host network stack; inspect active VPN via `scutil --nc list`.
+                let mut vpn_active = false;
+                let mut vpn_session: Option<String> = None;
+                #[cfg(target_os = "macos")]
+                if let Ok(out) = std::process::Command::new("scutil")
+                    .args(["--nc", "list"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    && out.status.success()
+                {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    for line in raw.lines() {
+                        if line.contains("(Connected)") {
+                            vpn_active = true;
+                            if let Some(q1) = line.find('"')
+                                && let Some(q2) = line[q1 + 1..].find('"')
+                            {
+                                let name = line[q1 + 1..q1 + 1 + q2].trim();
+                                if !name.is_empty() {
+                                    vpn_session = Some(name.to_string());
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                Ok(json!({
+                    "platform": "ios-sim",
+                    "wifi_enabled": true,
+                    "wifi_ip": Value::Null,
+                    "vpn_active": vpn_active,
+                    "vpn_pkg": Value::Null,
+                    "vpn_session": vpn_session,
+                    "vpn_region": vpn_session,
+                    "vpn_interface": Value::Null,
+                }))
+            }
+            DevicePlatform::Ios => self.call_daemon("net_status", &json!({}), 15.0),
+            DevicePlatform::Android => unreachable!(),
+        }
+    }
+
+    pub fn shade(&self, open: bool) -> Result<Value> {
+        let (_, _, w, h, _) = self.observe_raw().unwrap_or_else(|_| {
+            let (w, h) = self
+                .capture_image()
+                .map(|i| (i.width() as i32, i.height() as i32))
+                .unwrap_or((1179, 2556));
+            (Vec::new(), String::new(), w, h, "ios".to_string())
+        });
+        let (x1, y1, x2, y2, dur) = if open {
+            // Pull down from top-left (Notification Center on Face ID & Home button iPhones).
+            (
+                (w as f64 * 0.25) as i32,
+                4,
+                (w as f64 * 0.25) as i32,
+                (h as f64 * 0.65) as i32,
+                280,
+            )
+        } else {
+            // Swipe up from bottom edge to dismiss Notification Center.
+            (w / 2, (h - 8).max(1), w / 2, (h as f64 * 0.20) as i32, 240)
+        };
+        self.swipe_raw(x1, y1, x2, y2, dur)?;
+        Ok(json!({
+            "action": if open { "open" } else { "close" },
+            "platform": self.info.platform.as_str(),
+            "method": "edge_swipe",
+            "swipe": [x1, y1, x2, y2],
+        }))
     }
 }

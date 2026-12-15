@@ -321,6 +321,10 @@ pub fn validate_socket_name(name: &str) -> Result<()> {
 /// Core ADB transport abstraction so unit tests can run cleanly with a mock without touching a live device.
 pub trait AdbClient {
     fn endpoint(&self) -> &AdbEndpoint;
+    /// Optional path to the host `adb` CLI binary (None for mock/in-memory clients).
+    fn adb_exe(&self) -> Option<&str> {
+        None
+    }
     fn run(
         &self,
         args: &[&str],
@@ -1383,6 +1387,10 @@ impl RealAdb {
 impl AdbClient for RealAdb {
     fn endpoint(&self) -> &AdbEndpoint {
         &self.endpoint
+    }
+
+    fn adb_exe(&self) -> Option<&str> {
+        self.adb_bin.as_deref()
     }
 
     fn run(

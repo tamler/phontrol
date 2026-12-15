@@ -2,11 +2,13 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use serde_json::{Value, json};
@@ -64,7 +66,10 @@ const MIRROR_HTML_TEMPLATE: &str = r##"<!doctype html>
   .dot { width: 9px; height: 9px; border-radius: 50%; background: #34d399; box-shadow: 0 0 10px #34d399; }
   .dot.stale { background: #f59e0b; box-shadow: 0 0 10px #f59e0b; }
   .meta { color: #94a3b8; }
-  .controls { display: flex; gap: 14px; align-items: center; }
+  .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .btn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 3px 9px; font-family: inherit; font-size: 12px; cursor: pointer; }
+  .btn:hover { background: #334155; }
+  .btn.hidden { display: none; }
   label { display: flex; align-items: center; gap: 6px; cursor: pointer; color: #cbd5e1; }
   .stage {
     position: relative;
@@ -108,13 +113,16 @@ const MIRROR_HTML_TEMPLATE: &str = r##"<!doctype html>
     <div class="brand"><span id="dot" class="dot"></span>phontrol mirror <span id="mode" class="meta"></span></div>
     <div id="info" class="meta">connecting...</div>
     <div class="controls">
+      <button id="btnBack" class="btn hidden" type="button">Back</button>
+      <button id="btnHome" class="btn hidden" type="button">Home</button>
+      <button id="btnRecents" class="btn hidden" type="button">Recents</button>
       <label><input id="chkRefs" type="checkbox" checked /> [ref] overlay</label>
       <span id="coords" class="meta">@--,--</span>
     </div>
   </div>
   <div class="stage">
     <div id="viewport" class="viewport">
-      <img id="stream" src="/stream" alt="Android live stream" />
+      <img id="stream" src="/stream" alt="Phone live stream" />
       <svg id="overlay"></svg>
     </div>
   </div>
@@ -128,9 +136,31 @@ const info = document.getElementById('info');
 const modeEl = document.getElementById('mode');
 const coordsEl = document.getElementById('coords');
 const chkRefs = document.getElementById('chkRefs');
+const navBtns = [
+  [document.getElementById('btnBack'), 'back'],
+  [document.getElementById('btnHome'), 'home'],
+  [document.getElementById('btnRecents'), 'recents'],
+];
 let devW = 720, devH = 1560, interactive = false, isStale = true, lastEventTs = 0;
+let dragStart = null;
 
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+async function postControl(path, body) {
+  if (!interactive || isStale || !CONTROL_TOKEN) return;
+  await fetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Phontrol-Token': CONTROL_TOKEN,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+for (const [btn, keyName] of navBtns) {
+  btn.addEventListener('click', () => postControl('/key', { key: keyName }));
+}
 
 async function pollState() {
   try {
@@ -143,8 +173,11 @@ async function pollState() {
     isStale = Boolean(st.stale);
     vp.classList.toggle('interactive', interactive && !isStale);
     dot.classList.toggle('stale', isStale);
+    for (const [btn] of navBtns) btn.classList.toggle('hidden', !interactive);
     modeEl.textContent = interactive ? (isStale ? '(stale)' : '(interactive)') : '(read-only)';
-    info.textContent = `${st.serial} · ${devW}x${devH} · ${st.app_pkg || 'idle'} · ${st.fps.toFixed(1)} fps${isStale ? ' · STALE' : ''}`;
+    const plat = st.platform ? `[${st.platform}] ` : '';
+    const tx = st.transport ? ` · ${st.transport}` : '';
+    info.textContent = `${plat}${st.serial} · ${devW}x${devH} · ${st.app_pkg || 'idle'} · ${st.fps.toFixed(1)} fps${tx}${isStale ? ' · STALE' : ''}`;
     svg.setAttribute('viewBox', `0 0 ${devW} ${devH}`);
 
     let html = '';
@@ -176,28 +209,37 @@ async function pollState() {
   } catch (_) {}
 }
 
-img.addEventListener('mousemove', (e) => {
+function eventCoords(e) {
   const rect = img.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
+  if (rect.width <= 0 || rect.height <= 0) return null;
   const x = Math.min(devW - 1, Math.max(0, Math.floor((e.clientX - rect.left) / rect.width * devW)));
   const y = Math.min(devH - 1, Math.max(0, Math.floor((e.clientY - rect.top) / rect.height * devH)));
-  coordsEl.textContent = `@${x},${y}`;
+  return { x, y };
+}
+
+img.addEventListener('pointermove', (e) => {
+  const c = eventCoords(e);
+  if (c) coordsEl.textContent = `@${c.x},${c.y}`;
 });
 
-img.addEventListener('click', async (e) => {
+img.addEventListener('pointerdown', (e) => {
   if (!interactive || isStale || !CONTROL_TOKEN) return;
-  const rect = img.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-  const x = Math.min(devW - 1, Math.max(0, Math.floor((e.clientX - rect.left) / rect.width * devW)));
-  const y = Math.min(devH - 1, Math.max(0, Math.floor((e.clientY - rect.top) / rect.height * devH)));
-  await fetch('/tap', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Phontrol-Token': CONTROL_TOKEN,
-    },
-    body: JSON.stringify({ x, y })
-  });
+  const c = eventCoords(e);
+  if (c) dragStart = { x: c.x, y: c.y, t: performance.now() };
+});
+
+img.addEventListener('pointerup', async (e) => {
+  if (!interactive || isStale || !CONTROL_TOKEN) { dragStart = null; return; }
+  const c = eventCoords(e);
+  const start = dragStart;
+  dragStart = null;
+  if (!c) return;
+  if (start && Math.hypot(c.x - start.x, c.y - start.y) >= 16) {
+    const dur = Math.min(1500, Math.max(120, Math.round(performance.now() - start.t)));
+    await postControl('/swipe', { x1: start.x, y1: start.y, x2: c.x, y2: c.y, duration_ms: dur });
+  } else {
+    await postControl('/tap', { x: c.x, y: c.y });
+  }
 });
 
 setInterval(pollState, 350);
@@ -215,7 +257,395 @@ struct SharedMirrorState {
     device_height: u32,
     app_pkg: String,
     fps: f64,
+    transport: String,
     last_frame_at: Option<Instant>,
+}
+
+/// Platform-agnostic live mirror backend (Android ADB / physical iPhone CoreDevice / iOS Simulator).
+pub trait MirrorBackend: Send + Sync + 'static {
+    fn serial(&self) -> &str;
+    fn platform(&self) -> &str;
+    fn capture_frame(&self) -> Result<DynamicImage>;
+    fn current_app_pkg(&self) -> Option<String>;
+    fn tap(&self, x: i32, y: i32) -> Result<()>;
+    fn swipe(&self, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32) -> Result<()>;
+    fn key(&self, key: &str) -> Result<()>;
+    fn type_text(&self, text: &str, enter: bool) -> Result<()>;
+
+    /// Optional hardware-accelerated continuous JPEG stream producer (returns `true` once
+    /// streaming ran cleanly until `stop` was signaled; returns `false` to fall back to polling).
+    fn run_fast_stream(
+        &self,
+        _cfg: &MirrorConfig,
+        _device_size: (u32, u32),
+        _stop: Arc<AtomicBool>,
+        _on_jpeg: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        _on_heartbeat: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        false
+    }
+}
+
+fn find_ffmpeg_bin() -> Option<String> {
+    let candidates = if cfg!(windows) {
+        vec!["ffmpeg.exe", "ffmpeg"]
+    } else {
+        vec![
+            "ffmpeg",
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+        ]
+    };
+    for cand in candidates {
+        if Command::new(cand)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// Stream JPEG frames (`0xFF 0xD8` .. `0xFF 0xD9`) out of an `ffmpeg -f mjpeg pipe:1` reader.
+pub fn read_mjpeg_frames<R: Read>(
+    mut reader: R,
+    stop: &AtomicBool,
+    mut on_frame: impl FnMut(Vec<u8>),
+) -> usize {
+    let mut chunk = [0u8; 16384];
+    let mut buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut emitted = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        // Guard against unbounded memory if stream is malformed.
+        if buf.len() > 8 * 1024 * 1024 {
+            buf.clear();
+            continue;
+        }
+        loop {
+            let Some(soi) = buf.windows(2).position(|w| w == [0xFF, 0xD8]) else {
+                if buf.len() > 1 {
+                    let tail = buf[buf.len() - 1];
+                    buf.clear();
+                    buf.push(tail);
+                }
+                break;
+            };
+            if soi > 0 {
+                buf.drain(..soi);
+            }
+            let Some(eoi_rel) = buf[2..].windows(2).position(|w| w == [0xFF, 0xD9]) else {
+                break;
+            };
+            let end = 2 + eoi_rel + 2;
+            let frame: Vec<u8> = buf.drain(..end).collect();
+            on_frame(frame);
+            emitted += 1;
+        }
+    }
+    emitted
+}
+
+pub struct AndroidMirrorBackend<A: AdbClient + Clone + Send + Sync + 'static> {
+    adb: A,
+    dev: ResolvedDevice,
+    store: DeviceStateStore,
+}
+
+impl<A: AdbClient + Clone + Send + Sync + 'static> AndroidMirrorBackend<A> {
+    pub fn new(adb: A, dev: ResolvedDevice, store: DeviceStateStore) -> Self {
+        Self { adb, dev, store }
+    }
+}
+
+impl<A: AdbClient + Clone + Send + Sync + 'static> MirrorBackend for AndroidMirrorBackend<A> {
+    fn serial(&self) -> &str {
+        &self.dev.serial
+    }
+
+    fn platform(&self) -> &str {
+        "android"
+    }
+
+    fn capture_frame(&self) -> Result<DynamicImage> {
+        capture_pil_image(&self.adb, &self.dev.serial, 6.0).map(|(img, _)| img)
+    }
+
+    fn current_app_pkg(&self) -> Option<String> {
+        self.adb
+            .screen_meta(&self.dev.serial, 4.0)
+            .ok()
+            .map(|m| m.app_pkg)
+    }
+
+    fn tap(&self, x: i32, y: i32) -> Result<()> {
+        let (xs, ys) = (x.to_string(), y.to_string());
+        self.adb
+            .shell_args(&self.dev.serial, &["input", "tap", &xs, &ys], 5.0, true)?;
+        Ok(())
+    }
+
+    fn swipe(&self, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32) -> Result<()> {
+        let (a, b, c, d, ms) = (
+            x1.to_string(),
+            y1.to_string(),
+            x2.to_string(),
+            y2.to_string(),
+            duration_ms.to_string(),
+        );
+        self.adb.shell_args(
+            &self.dev.serial,
+            &["input", "swipe", &a, &b, &c, &d, &ms],
+            8.0,
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn key(&self, key: &str) -> Result<()> {
+        let drv = PhoneDriver::new(&self.adb, self.dev.clone(), self.store.clone());
+        drv.press_key(key).map(|_| ())
+    }
+
+    fn type_text(&self, text: &str, enter: bool) -> Result<()> {
+        let drv = PhoneDriver::new(&self.adb, self.dev.clone(), self.store.clone());
+        drv.type_text(text, None, false, enter, true, false)
+            .map(|_| ())
+    }
+
+    fn run_fast_stream(
+        &self,
+        cfg: &MirrorConfig,
+        device_size: (u32, u32),
+        stop: Arc<AtomicBool>,
+        on_jpeg: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        on_heartbeat: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        if cfg.grid {
+            return false;
+        }
+        let Some(adb_bin) = self.adb.adb_exe() else {
+            return false;
+        };
+        let Some(ffmpeg_bin) = find_ffmpeg_bin() else {
+            return false;
+        };
+        let (dw, dh) = device_size;
+        if dw < 64 || dh < 64 {
+            return false;
+        }
+        // Many mobile AVC hardware encoders prefer dimensions divisible by 8.
+        let (mut sw, mut sh) = if cfg.max_dim > 0 && dw.max(dh) > cfg.max_dim {
+            let sc = cfg.max_dim as f64 / dw.max(dh) as f64;
+            (
+                ((dw as f64 * sc).round() as u32).max(64),
+                ((dh as f64 * sc).round() as u32).max(64),
+            )
+        } else {
+            (dw, dh)
+        };
+        sw = (sw & !7).max(64);
+        sh = (sh & !7).max(64);
+        let size_arg = format!("{sw}x{sh}");
+        let qv = (((100u32.saturating_sub(cfg.quality.clamp(1, 95) as u32)) * 29) / 99 + 2)
+            .clamp(2, 31)
+            .to_string();
+        let min_frame_gap = Duration::from_secs_f64(1.0 / cfg.fps.clamp(1, 30) as f64);
+
+        let mut total_emitted = 0usize;
+        while !stop.load(Ordering::Relaxed) {
+            let mut adb_cmd = Command::new(adb_bin);
+            let ep = self.adb.endpoint();
+            if ep.host != "127.0.0.1" {
+                adb_cmd.args(["-H", &ep.host]);
+            }
+            if ep.port != 5037 {
+                adb_cmd.args(["-P", &ep.port.to_string()]);
+            }
+            adb_cmd
+                .args([
+                    "-s",
+                    &self.dev.serial,
+                    "exec-out",
+                    "screenrecord",
+                    "--output-format=h264",
+                    "--time-limit",
+                    "180",
+                    "--size",
+                    &size_arg,
+                    "--bit-rate",
+                    "4000000",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+
+            let Ok(mut adb_child) = adb_cmd.spawn() else {
+                return total_emitted > 0;
+            };
+            let Some(adb_stdout) = adb_child.stdout.take() else {
+                let _ = adb_child.kill();
+                let _ = adb_child.wait();
+                return total_emitted > 0;
+            };
+
+            let Ok(mut ff_child) = Command::new(&ffmpeg_bin)
+                .args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-probesize",
+                    "32768",
+                    "-analyzeduration",
+                    "100000",
+                    "-f",
+                    "h264",
+                    "-i",
+                    "pipe:0",
+                    "-fps_mode",
+                    "passthrough",
+                    "-strict",
+                    "unofficial",
+                    "-f",
+                    "mjpeg",
+                    "-q:v",
+                    &qv,
+                    "pipe:1",
+                ])
+                .stdin(Stdio::from(adb_stdout))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                let _ = adb_child.kill();
+                let _ = adb_child.wait();
+                return total_emitted > 0;
+            };
+
+            let Some(ff_stdout) = ff_child.stdout.take() else {
+                let _ = ff_child.kill();
+                let _ = adb_child.kill();
+                let _ = ff_child.wait();
+                let _ = adb_child.wait();
+                return total_emitted > 0;
+            };
+
+            let seg_done = Arc::new(AtomicBool::new(false));
+            let seg_done_w = seg_done.clone();
+            let stop_w = stop.clone();
+            let hb_w = on_heartbeat.clone();
+            let adb_handle = Arc::new(Mutex::new(adb_child));
+            let ff_handle = Arc::new(Mutex::new(ff_child));
+            let adb_w = adb_handle.clone();
+            let ff_w = ff_handle.clone();
+            let killer = thread::spawn(move || {
+                let mut ticks = 0u32;
+                while !seg_done_w.load(Ordering::Relaxed) {
+                    if stop_w.load(Ordering::Relaxed) {
+                        if let Ok(mut c) = adb_w.lock() {
+                            let _ = c.kill();
+                        }
+                        if let Ok(mut c) = ff_w.lock() {
+                            let _ = c.kill();
+                        }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                    ticks += 1;
+                    if ticks.is_multiple_of(40) {
+                        // Refresh freshness while stream is alive on static screens.
+                        hb_w();
+                    }
+                }
+            });
+
+            let seg_started = Instant::now();
+            let mut last_emit = Instant::now() - min_frame_gap;
+            let seg_frames = read_mjpeg_frames(ff_stdout, &stop, |jpeg| {
+                if last_emit.elapsed() >= min_frame_gap {
+                    last_emit = Instant::now();
+                    on_jpeg(jpeg);
+                }
+            });
+            seg_done.store(true, Ordering::Relaxed);
+            let _ = killer.join();
+            if let Ok(mut c) = ff_handle.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            if let Ok(mut c) = adb_handle.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            total_emitted += seg_frames;
+            if seg_frames == 0 && seg_started.elapsed() < Duration::from_secs(5) {
+                // `screenrecord --output-format=h264` unsupported or blocked (e.g. FLAG_SECURE):
+                // fall back cleanly to `screencap -p` polling.
+                return false;
+            }
+        }
+        total_emitted > 0
+    }
+}
+
+#[cfg(feature = "ios")]
+pub struct IosMirrorBackend {
+    drv: crate::ios::driver::IosDriver,
+}
+
+#[cfg(feature = "ios")]
+impl IosMirrorBackend {
+    pub fn new(drv: crate::ios::driver::IosDriver) -> Self {
+        Self { drv }
+    }
+}
+
+#[cfg(feature = "ios")]
+impl MirrorBackend for IosMirrorBackend {
+    fn serial(&self) -> &str {
+        &self.drv.info.udid
+    }
+
+    fn platform(&self) -> &str {
+        self.drv.info.platform.as_str()
+    }
+
+    fn capture_frame(&self) -> Result<DynamicImage> {
+        self.drv.capture_image()
+    }
+
+    fn current_app_pkg(&self) -> Option<String> {
+        None
+    }
+
+    fn tap(&self, x: i32, y: i32) -> Result<()> {
+        self.drv.tap(&format!("{x},{y}"), None, false).map(|_| ())
+    }
+
+    fn swipe(&self, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32) -> Result<()> {
+        self.drv.swipe_raw(x1, y1, x2, y2, duration_ms).map(|_| ())
+    }
+
+    fn key(&self, key: &str) -> Result<()> {
+        self.drv.key(key).map(|_| ())
+    }
+
+    fn type_text(&self, text: &str, enter: bool) -> Result<()> {
+        self.drv.type_text(text, None, false, enter).map(|_| ())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -544,13 +974,13 @@ fn parse_http_request(
     })
 }
 
-struct MirrorContext<A: AdbClient> {
+struct MirrorContext<B: MirrorBackend> {
     shared: Arc<RwLock<SharedMirrorState>>,
+    frame_notify: Arc<(Mutex<u64>, Condvar)>,
     stop: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
     active_streams: Arc<AtomicUsize>,
-    adb: A,
-    serial: String,
+    backend: Arc<B>,
     store: DeviceStateStore,
     bind: String,
     actual_port: u16,
@@ -566,7 +996,92 @@ impl Drop for AtomicDecrement {
     }
 }
 
-fn handle_client<A: AdbClient>(mut stream: TcpStream, ctx: Arc<MirrorContext<A>>) {
+fn validate_interactive_post<B: MirrorBackend>(
+    req: &ParsedHttpRequest,
+    ctx: &MirrorContext<B>,
+    stream: &mut TcpStream,
+) -> Option<(u32, u32, Value)> {
+    if !ctx.interactive {
+        write_http_response(
+            stream,
+            "403 Forbidden",
+            "application/json",
+            "",
+            br#"{"ok":false,"error":"mirror is read-only"}"#,
+        );
+        return None;
+    }
+    if req.token != ctx.control_token {
+        write_http_response(
+            stream,
+            "403 Forbidden",
+            "application/json",
+            "",
+            br#"{"ok":false,"error":"invalid control token"}"#,
+        );
+        return None;
+    }
+    if !req
+        .content_type
+        .to_ascii_lowercase()
+        .starts_with("application/json")
+    {
+        write_http_response(
+            stream,
+            "415 Unsupported Media Type",
+            "application/json",
+            "",
+            br#"{"ok":false,"error":"content-type must be application/json"}"#,
+        );
+        return None;
+    }
+    if !req.origin.is_empty()
+        && !is_allowed_origin(&req.origin, &ctx.bind, ctx.actual_port, ctx.loopback_only)
+    {
+        write_http_response(
+            stream,
+            "403 Forbidden",
+            "application/json",
+            "",
+            br#"{"ok":false,"error":"origin forbidden"}"#,
+        );
+        return None;
+    }
+    let (dw, dh, stale) = ctx
+        .shared
+        .read()
+        .ok()
+        .map(|s| {
+            let stale = s
+                .last_frame_at
+                .is_none_or(|t| t.elapsed().as_secs_f64() > FRAME_STALE_SECS);
+            (s.device_width, s.device_height, stale)
+        })
+        .unwrap_or((0, 0, true));
+    if stale || dw == 0 || dh == 0 {
+        write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            "",
+            br#"{"ok":false,"error":"frame stale or unavailable"}"#,
+        );
+        return None;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+        write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "",
+            br#"{"ok":false,"error":"invalid json body"}"#,
+        );
+        return None;
+    };
+    Some((dw, dh, v))
+}
+
+fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext<B>>) {
     let _conn_guard = AtomicDecrement(ctx.active_conns.clone());
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -653,7 +1168,7 @@ fn handle_client<A: AdbClient>(mut stream: TcpStream, ctx: Arc<MirrorContext<A>>
             write_http_response(&mut stream, "200 OK", "image/jpeg", "", &jpeg);
         }
         ("GET", "/state.json") => {
-            let (dw, dh, app, fps, frame_age_ms, stale) = ctx
+            let (dw, dh, app, fps, transport, frame_age_ms, stale) = ctx
                 .shared
                 .read()
                 .ok()
@@ -665,11 +1180,12 @@ fn handle_client<A: AdbClient>(mut stream: TcpStream, ctx: Arc<MirrorContext<A>>
                         s.device_height,
                         s.app_pkg.clone(),
                         s.fps,
+                        s.transport.clone(),
                         age.map(|a| (a * 1000.0).round() as u64),
                         stale,
                     )
                 })
-                .unwrap_or((0, 0, String::new(), 0.0, None, true));
+                .unwrap_or((0, 0, String::new(), 0.0, String::new(), None, true));
 
             // Strictly non-mutating read of refs.json, filtered to latest generation + current app.
             let refs: Vec<Value> = ctx
@@ -704,7 +1220,9 @@ fn handle_client<A: AdbClient>(mut stream: TcpStream, ctx: Arc<MirrorContext<A>>
 
             let events = ctx.store.load_ui_events();
             let payload = json!({
-                "serial": ctx.serial,
+                "serial": ctx.backend.serial(),
+                "platform": ctx.backend.platform(),
+                "transport": transport,
                 "device_width": dw,
                 "device_height": dh,
                 "app_pkg": app,
@@ -743,6 +1261,7 @@ fn handle_client<A: AdbClient>(mut stream: TcpStream, ctx: Arc<MirrorContext<A>>
                 return;
             }
             let mut last_seq = 0u64;
+            let (lock, cvar) = &*ctx.frame_notify;
             while !ctx.stop.load(Ordering::Relaxed) {
                 let maybe = ctx.shared.read().ok().and_then(|s| {
                     if s.seq != last_seq && !s.jpeg.is_empty() {
@@ -764,87 +1283,17 @@ fn handle_client<A: AdbClient>(mut stream: TcpStream, ctx: Arc<MirrorContext<A>>
                     {
                         break;
                     }
+                } else if let Ok(guard) = lock.lock() {
+                    if *guard == last_seq {
+                        let _ = cvar.wait_timeout(guard, Duration::from_millis(200));
+                    }
                 } else {
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(20));
                 }
             }
         }
         ("POST", "/tap") => {
-            if !ctx.interactive {
-                write_http_response(
-                    &mut stream,
-                    "403 Forbidden",
-                    "application/json",
-                    "",
-                    br#"{"ok":false,"error":"mirror is read-only"}"#,
-                );
-                return;
-            }
-            if req.token != ctx.control_token {
-                write_http_response(
-                    &mut stream,
-                    "403 Forbidden",
-                    "application/json",
-                    "",
-                    br#"{"ok":false,"error":"invalid control token"}"#,
-                );
-                return;
-            }
-            if !req
-                .content_type
-                .to_ascii_lowercase()
-                .starts_with("application/json")
-            {
-                write_http_response(
-                    &mut stream,
-                    "415 Unsupported Media Type",
-                    "application/json",
-                    "",
-                    br#"{"ok":false,"error":"content-type must be application/json"}"#,
-                );
-                return;
-            }
-            if !req.origin.is_empty()
-                && !is_allowed_origin(&req.origin, &ctx.bind, ctx.actual_port, ctx.loopback_only)
-            {
-                write_http_response(
-                    &mut stream,
-                    "403 Forbidden",
-                    "application/json",
-                    "",
-                    br#"{"ok":false,"error":"origin forbidden"}"#,
-                );
-                return;
-            }
-            let (dw, dh, stale) = ctx
-                .shared
-                .read()
-                .ok()
-                .map(|s| {
-                    let stale = s
-                        .last_frame_at
-                        .is_none_or(|t| t.elapsed().as_secs_f64() > FRAME_STALE_SECS);
-                    (s.device_width, s.device_height, stale)
-                })
-                .unwrap_or((0, 0, true));
-            if stale || dw == 0 || dh == 0 {
-                write_http_response(
-                    &mut stream,
-                    "503 Service Unavailable",
-                    "application/json",
-                    "",
-                    br#"{"ok":false,"error":"frame stale or unavailable"}"#,
-                );
-                return;
-            }
-            let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-                write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "application/json",
-                    "",
-                    br#"{"ok":false,"error":"invalid json body"}"#,
-                );
+            let Some((dw, dh, v)) = validate_interactive_post(&req, &ctx, &mut stream) else {
                 return;
             };
             let (Some(x), Some(y)) = (v["x"].as_i64(), v["y"].as_i64()) else {
@@ -877,14 +1326,187 @@ fn handle_client<A: AdbClient>(mut stream: TcpStream, ctx: Arc<MirrorContext<A>>
                 );
                 return;
             };
-            let (xs, ys) = (x.to_string(), y.to_string());
-            match ctx
-                .adb
-                .shell_args(&ctx.serial, &["input", "tap", &xs, &ys], 5.0, true)
-            {
+            match ctx.backend.tap(x as i32, y as i32) {
                 Ok(_) => {
                     ctx.store
                         .record_ui_event("tap", x as i32, y as i32, Some("mirror"));
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        br#"{"ok":true}"#,
+                    );
+                }
+                Err(e) => {
+                    let body = json!({ "ok": false, "error": e.message }).to_string();
+                    write_http_response(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        "application/json",
+                        "",
+                        body.as_bytes(),
+                    );
+                }
+            }
+        }
+        ("POST", "/swipe") => {
+            let Some((dw, dh, v)) = validate_interactive_post(&req, &ctx, &mut stream) else {
+                return;
+            };
+            let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                v["x1"].as_i64(),
+                v["y1"].as_i64(),
+                v["x2"].as_i64(),
+                v["y2"].as_i64(),
+            ) else {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    br#"{"ok":false,"error":"invalid swipe coords"}"#,
+                );
+                return;
+            };
+            if x1 < 0
+                || y1 < 0
+                || x2 < 0
+                || y2 < 0
+                || x1 >= dw as i64
+                || y1 >= dh as i64
+                || x2 >= dw as i64
+                || y2 >= dh as i64
+            {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    br#"{"ok":false,"error":"swipe coords out of device bounds"}"#,
+                );
+                return;
+            }
+            let dur = v["duration_ms"].as_u64().unwrap_or(260).clamp(50, 5000) as u32;
+            let Ok(_lock) = ctx.store.lock(5.0) else {
+                write_http_response(
+                    &mut stream,
+                    "409 Conflict",
+                    "application/json",
+                    "",
+                    br#"{"ok":false,"error":"device lock busy"}"#,
+                );
+                return;
+            };
+            match ctx
+                .backend
+                .swipe(x1 as i32, y1 as i32, x2 as i32, y2 as i32, dur)
+            {
+                Ok(_) => {
+                    ctx.store
+                        .record_ui_event("swipe", x2 as i32, y2 as i32, Some("mirror"));
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        br#"{"ok":true}"#,
+                    );
+                }
+                Err(e) => {
+                    let body = json!({ "ok": false, "error": e.message }).to_string();
+                    write_http_response(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        "application/json",
+                        "",
+                        body.as_bytes(),
+                    );
+                }
+            }
+        }
+        ("POST", "/key") => {
+            let Some((_, _, v)) = validate_interactive_post(&req, &ctx, &mut stream) else {
+                return;
+            };
+            let Some(key) = v["key"]
+                .as_str()
+                .map(str::trim)
+                .filter(|k| !k.is_empty() && k.len() <= 64)
+            else {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    br#"{"ok":false,"error":"invalid key"}"#,
+                );
+                return;
+            };
+            let Ok(_lock) = ctx.store.lock(5.0) else {
+                write_http_response(
+                    &mut stream,
+                    "409 Conflict",
+                    "application/json",
+                    "",
+                    br#"{"ok":false,"error":"device lock busy"}"#,
+                );
+                return;
+            };
+            match ctx.backend.key(key) {
+                Ok(_) => {
+                    ctx.store.record_ui_event("key", 0, 0, Some(key));
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "",
+                        br#"{"ok":true}"#,
+                    );
+                }
+                Err(e) => {
+                    let body = json!({ "ok": false, "error": e.message }).to_string();
+                    write_http_response(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        "application/json",
+                        "",
+                        body.as_bytes(),
+                    );
+                }
+            }
+        }
+        ("POST", "/type") => {
+            let Some((_, _, v)) = validate_interactive_post(&req, &ctx, &mut stream) else {
+                return;
+            };
+            let Some(text) = v["text"]
+                .as_str()
+                .filter(|t| !t.is_empty() && t.len() <= 2048)
+            else {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    br#"{"ok":false,"error":"invalid text"}"#,
+                );
+                return;
+            };
+            let enter = v["enter"].as_bool().unwrap_or(false);
+            let Ok(_lock) = ctx.store.lock(5.0) else {
+                write_http_response(
+                    &mut stream,
+                    "409 Conflict",
+                    "application/json",
+                    "",
+                    br#"{"ok":false,"error":"device lock busy"}"#,
+                );
+                return;
+            };
+            match ctx.backend.type_text(text, enter) {
+                Ok(_) => {
+                    ctx.store.record_ui_event("type", 0, 0, Some("mirror"));
                     write_http_response(
                         &mut stream,
                         "200 OK",
@@ -917,10 +1539,19 @@ pub fn run_mirror_server<A: AdbClient + Clone + Send + Sync + 'static>(
     store: DeviceStateStore,
     cfg: MirrorConfig,
 ) -> Result<Value> {
-    if !(1..=15).contains(&cfg.fps) {
+    let backend = AndroidMirrorBackend::new(adb, dev, store.clone());
+    run_mirror_server_with_backend(backend, store, cfg)
+}
+
+pub fn run_mirror_server_with_backend<B: MirrorBackend>(
+    backend: B,
+    store: DeviceStateStore,
+    cfg: MirrorConfig,
+) -> Result<Value> {
+    if !(1..=30).contains(&cfg.fps) {
         return Err(PhontrolError::validation(
             "invalid_fps",
-            "--fps must be between 1 and 15.",
+            "--fps must be between 1 and 30.",
         ));
     }
     if !(1..=95).contains(&cfg.quality) {
@@ -961,13 +1592,25 @@ pub fn run_mirror_server<A: AdbClient + Clone + Send + Sync + 'static>(
             format!("Failed to bind mirror server on {addr}: {e}"),
         )
     })?;
-    run_mirror_on_listener(adb, dev, store, cfg, listener, None)
+    run_mirror_on_listener_with_backend(backend, store, cfg, listener, None)
 }
 
 /// Serve the mirror on an already-bound `TcpListener` (ideal for zero-race tests).
 pub fn run_mirror_on_listener<A: AdbClient + Clone + Send + Sync + 'static>(
     adb: A,
     dev: ResolvedDevice,
+    store: DeviceStateStore,
+    cfg: MirrorConfig,
+    listener: TcpListener,
+    ready_tx: Option<std::sync::mpsc::Sender<(u16, String)>>,
+) -> Result<Value> {
+    let backend = AndroidMirrorBackend::new(adb, dev, store.clone());
+    run_mirror_on_listener_with_backend(backend, store, cfg, listener, ready_tx)
+}
+
+/// Serve any `MirrorBackend` (Android, physical iPhone CoreDevice, or iOS Simulator) on a bound listener.
+pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
+    backend: B,
     store: DeviceStateStore,
     cfg: MirrorConfig,
     listener: TcpListener,
@@ -989,8 +1632,9 @@ pub fn run_mirror_on_listener<A: AdbClient + Clone + Send + Sync + 'static>(
 
     let url = format!("http://{}:{actual_port}", cfg.bind);
     eprintln!(
-        "phontrol mirror listening on {url} (device={}, mode={})",
-        dev.serial,
+        "phontrol mirror listening on {url} (device={}, platform={}, mode={})",
+        backend.serial(),
+        backend.platform(),
         if cfg.interactive {
             "interactive"
         } else {
@@ -1002,18 +1646,20 @@ pub fn run_mirror_on_listener<A: AdbClient + Clone + Send + Sync + 'static>(
         let _ = tx.send((actual_port, control_token.clone()));
     }
 
+    let backend = Arc::new(backend);
     let shared = Arc::new(RwLock::new(SharedMirrorState::default()));
+    let frame_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let active_streams = Arc::new(AtomicUsize::new(0));
 
     let ctx = Arc::new(MirrorContext {
         shared: shared.clone(),
+        frame_notify: frame_notify.clone(),
         stop: stop.clone(),
         active_conns: active_conns.clone(),
         active_streams,
-        adb: adb.clone(),
-        serial: dev.serial.clone(),
+        backend: backend.clone(),
         store: store.clone(),
         bind: cfg.bind.clone(),
         actual_port,
@@ -1022,19 +1668,142 @@ pub fn run_mirror_on_listener<A: AdbClient + Clone + Send + Sync + 'static>(
         control_token,
     });
 
-    // Background capture thread so multiple browser tabs share one ADB capture loop.
+    // Background capture thread so multiple browser tabs share one capture pipeline.
     let cap_shared = shared.clone();
+    let cap_notify = frame_notify.clone();
     let cap_stop = stop.clone();
-    let cap_adb = adb;
-    let cap_serial = dev.serial.clone();
+    let cap_backend = backend.clone();
     let cap_store = store;
     let cap_cfg = cfg.clone();
     let cap_handle = thread::spawn(move || {
+        let notify_seq = |seq: u64| {
+            let (lock, cvar) = &*cap_notify;
+            if let Ok(mut g) = lock.lock() {
+                *g = seq;
+                cvar.notify_all();
+            }
+        };
+
+        // 1. Capture one initial snapshot immediately so `/frame.jpg`, `/stream`, and dimensions
+        // are ready right away (even if the screen is static).
+        let mut device_size: (u32, u32) = (0, 0);
+        let mut cached_app = cap_backend.current_app_pkg().unwrap_or_default();
+        if let Ok(img) = cap_backend.capture_frame() {
+            let (dw, dh) = (img.width(), img.height());
+            device_size = (dw, dh);
+            let (scale, mut out_img) = if cap_cfg.max_dim > 0 && dw.max(dh) > cap_cfg.max_dim {
+                let sc = cap_cfg.max_dim as f64 / dw.max(dh) as f64;
+                let nw = ((dw as f64 * sc).round() as u32).max(1);
+                let nh = ((dh as f64 * sc).round() as u32).max(1);
+                (sc, img.resize_exact(nw, nh, FilterType::Triangle))
+            } else {
+                (1.0, img)
+            };
+            if cap_cfg.grid
+                && let Ok(g) = draw_grid_overlay(&out_img, cap_cfg.grid_step, scale, (0, 0))
+            {
+                out_img = g;
+            }
+            if let Ok(jpeg) = encode_jpeg(&out_img, cap_cfg.quality) {
+                if let Ok(mut st) = cap_shared.write() {
+                    st.jpeg = jpeg;
+                    st.seq = 1;
+                    st.device_width = dw;
+                    st.device_height = dh;
+                    st.app_pkg = cached_app.clone();
+                    st.fps = 1.0;
+                    st.transport = "poll".to_string();
+                    st.last_frame_at = Some(Instant::now());
+                }
+                notify_seq(1);
+            }
+        }
+
+        // 2. Try fast hardware-accelerated continuous stream (e.g. Android H.264 -> MJPEG).
+        if !cap_stop.load(Ordering::Relaxed) && device_size.0 > 0 && device_size.1 > 0 {
+            let fast_shared = cap_shared.clone();
+            let fast_notify = cap_notify.clone();
+            let fast_store = cap_store.clone();
+            let fast_backend = cap_backend.clone();
+            let fps_cap = cap_cfg.fps as f64;
+            let last_t = Arc::new(Mutex::new(Instant::now()));
+            let last_meta = Arc::new(Mutex::new(Instant::now()));
+            let last_mark = Arc::new(Mutex::new(Instant::now()));
+            let on_jpeg: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |jpeg: Vec<u8>| {
+                let now = Instant::now();
+                let dt = last_t
+                    .lock()
+                    .map(|mut t| {
+                        let d = now.duration_since(*t).as_secs_f64().max(0.001);
+                        *t = now;
+                        d
+                    })
+                    .unwrap_or(0.1);
+                let new_seq = if let Ok(mut st) = fast_shared.write() {
+                    st.seq += 1;
+                    st.jpeg = jpeg;
+                    st.transport = "h264".to_string();
+                    st.fps = (st.fps * 0.7 + (1.0 / dt).min(fps_cap) * 0.3).min(fps_cap);
+                    st.last_frame_at = Some(now);
+                    st.seq
+                } else {
+                    0
+                };
+                if new_seq > 0 {
+                    let (lock, cvar) = &*fast_notify;
+                    if let Ok(mut g) = lock.lock() {
+                        *g = new_seq;
+                        cvar.notify_all();
+                    }
+                }
+            });
+            let hb_shared = cap_shared.clone();
+            let on_heartbeat: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if last_mark
+                    .lock()
+                    .is_ok_and(|t| t.elapsed() >= Duration::from_secs(30))
+                {
+                    fast_store.set_mirror_active(true);
+                    if let Ok(mut t) = last_mark.lock() {
+                        *t = Instant::now();
+                    }
+                }
+                let updated_app = if last_meta
+                    .lock()
+                    .is_ok_and(|t| t.elapsed() >= Duration::from_secs(2))
+                {
+                    if let Ok(mut t) = last_meta.lock() {
+                        *t = Instant::now();
+                    }
+                    fast_backend.current_app_pkg()
+                } else {
+                    None
+                };
+                if let Ok(mut st) = hb_shared.write() {
+                    st.transport = "h264".to_string();
+                    st.last_frame_at = Some(Instant::now());
+                    if let Some(app) = updated_app {
+                        st.app_pkg = app;
+                    }
+                }
+            });
+            if cap_backend.run_fast_stream(
+                &cap_cfg,
+                device_size,
+                cap_stop.clone(),
+                on_jpeg,
+                on_heartbeat,
+            ) {
+                return;
+            }
+        }
+
+        // 3. Universal high-throughput frame polling fallback (iOS CoreDevice, iOS Simulator,
+        // Android with --grid, or environments without host ffmpeg).
         let interval = Duration::from_secs_f64(1.0 / cap_cfg.fps as f64);
-        let mut seq = 0u64;
-        let mut last_meta_at = Instant::now() - Duration::from_secs(10);
+        let mut seq = cap_shared.read().map(|s| s.seq).unwrap_or(0);
+        let mut last_meta_at = Instant::now();
         let mut last_marker_at = Instant::now();
-        let mut cached_app = String::new();
         while !cap_stop.load(Ordering::Relaxed) {
             let t0 = Instant::now();
             if last_marker_at.elapsed() >= Duration::from_secs(30) {
@@ -1042,12 +1811,12 @@ pub fn run_mirror_on_listener<A: AdbClient + Clone + Send + Sync + 'static>(
                 last_marker_at = Instant::now();
             }
             if last_meta_at.elapsed() >= Duration::from_secs(1) {
-                if let Ok(m) = cap_adb.screen_meta(&cap_serial, 4.0) {
-                    cached_app = m.app_pkg;
+                if let Some(app) = cap_backend.current_app_pkg() {
+                    cached_app = app;
                 }
                 last_meta_at = Instant::now();
             }
-            if let Ok((img, _)) = capture_pil_image(&cap_adb, &cap_serial, 6.0) {
+            if let Ok(img) = cap_backend.capture_frame() {
                 let (dw, dh) = (img.width(), img.height());
                 let (scale, mut out_img) = if cap_cfg.max_dim > 0 && dw.max(dh) > cap_cfg.max_dim {
                     let sc = cap_cfg.max_dim as f64 / dw.max(dh) as f64;
@@ -1072,8 +1841,10 @@ pub fn run_mirror_on_listener<A: AdbClient + Clone + Send + Sync + 'static>(
                         st.device_height = dh;
                         st.app_pkg = cached_app.clone();
                         st.fps = (1.0 / dt).min(cap_cfg.fps as f64);
+                        st.transport = "poll".to_string();
                         st.last_frame_at = Some(Instant::now());
                     }
+                    notify_seq(seq);
                 }
             }
             let elapsed = t0.elapsed();
@@ -1122,15 +1893,27 @@ pub fn run_mirror_on_listener<A: AdbClient + Clone + Send + Sync + 'static>(
     }
 
     stop.store(true, Ordering::Relaxed);
+    {
+        let (lock, cvar) = &*frame_notify;
+        if let Ok(mut g) = lock.lock() {
+            *g = g.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
     let _ = cap_handle.join();
     // Wait for all active handlers to finish cleanly before returning.
     for h in workers {
         let _ = h.join();
     }
-    let frames = shared.read().map(|s| s.seq).unwrap_or(0);
+    let (frames, transport) = shared
+        .read()
+        .map(|s| (s.seq, s.transport.clone()))
+        .unwrap_or((0, String::new()));
     Ok(json!({
         "url": url,
         "port": actual_port,
+        "platform": backend.platform(),
+        "transport": transport,
         "frames_captured": frames,
         "elapsed_sec": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
     }))

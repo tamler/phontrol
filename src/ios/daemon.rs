@@ -222,6 +222,7 @@ async fn handle_daemon_method(
             session.open_uri(uri, bundle_id).await
         }
         "battery" => session.battery().await,
+        "net_status" => session.net_status().await,
         other => Err(PhontrolError::validation(
             "unknown_daemon_method",
             format!("Unknown iOS daemon method: {other:?}"),

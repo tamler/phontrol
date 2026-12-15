@@ -1268,6 +1268,54 @@ impl<'a> PhoneDriver<'a> {
         Ok(json!({ "key": cleaned, "keycode": keycode }))
     }
 
+    /// Open or close the Android notification shade via `cmd statusbar`, falling back to edge swipe.
+    pub fn shade(&self, open: bool) -> Result<Value> {
+        let subcmd = if open {
+            "expand-notifications"
+        } else {
+            "collapse"
+        };
+        let out = self
+            .adb
+            .shell_args(
+                &self.device.serial,
+                &["cmd", "statusbar", subcmd],
+                8.0,
+                false,
+            )
+            .unwrap_or_default();
+        let low = out.to_ascii_lowercase();
+        let statusbar_failed = low.contains("unknown")
+            || low.contains("error")
+            || low.contains("not found")
+            || low.contains("exception");
+        if !statusbar_failed {
+            self.store
+                .record_ui_event("shade", 0, 0, Some(if open { "open" } else { "close" }));
+            return Ok(json!({
+                "action": if open { "open" } else { "close" },
+                "platform": "android",
+                "method": "statusbar",
+                "command": format!("cmd statusbar {subcmd}"),
+            }));
+        }
+        // Fallback edge swipe if `cmd statusbar` is unavailable on a custom ROM.
+        let meta = self.adb.screen_meta(&self.device.serial, 6.0)?;
+        let (w, h) = (meta.width.max(1), meta.height.max(1));
+        let (x1, y1, x2, y2, dur) = if open {
+            (w / 2, 4, w / 2, (h as f64 * 0.70) as i32, 280)
+        } else {
+            (w / 2, (h - 10).max(1), w / 2, (h as f64 * 0.15) as i32, 240)
+        };
+        self.swipe(&format!("{x1},{y1}"), &format!("{x2},{y2}"), dur)?;
+        Ok(json!({
+            "action": if open { "open" } else { "close" },
+            "platform": "android",
+            "method": "edge_swipe",
+            "swipe": [x1, y1, x2, y2],
+        }))
+    }
+
     // --- Clipboard-Free Unicode / Emoji AdbKeyboard Typing ---
 
     fn current_android_user(&self) -> String {

@@ -293,7 +293,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.10.1` (Pure Rust) |
+| Surface | Status in `v0.11.0` (Pure Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (Android + iOS `usbmuxd` + Xcode Simulator + native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (Android + iOS `usbmuxd` + `tesseract` OCR fallback) |
@@ -309,7 +309,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 Global options (before subcommand): `-s/--serial <serial_udid_or_alias>`, `--platform <android|ios|ios-sim>`, `--json`, `--state-dir <path>`, `--lock-timeout <sec>`.
 
 <details open>
-<summary><b>All 54 Commands & Exit Codes</b></summary>
+<summary><b>All 55 Commands & Exit Codes</b></summary>
 
 | Command | Purpose |
 | --- | --- |
@@ -317,9 +317,9 @@ Global options (before subcommand): `-s/--serial <serial_udid_or_alias>`, `--pla
 | `setup [--apk PATH]` | Download (SHA-256 verified) & install optional MIT `u2.apk` for Unicode IME & fast JSON-RPC |
 | `skill <print\|install>` | Print or install the embedded agent `SKILL.md` |
 | `devices [--details]` / `status` | List attached ADB devices (with optional hardware ID, OS, IPs, battery, aliases) / inspect foreground app, size, rotation, lock state |
-| `alias <set\|list\|remove>` | Map friendly local names to phones (`aliases.json`, `0600`) with hardware-serial verification across USB/Tailscale switches |
+| `alias <set\|list\|remove>` | Map friendly local names to phones (`aliases.json`, `0600`) with hardware-serial verification across USB/Tailscale switches (custom `--state-dir` falls back to global `aliases.json` on lookup) |
 | `digest [--since-last] [--cursor C] [--peek] [--reset] [--pkg P1,P2] [--redact] [--follow --interval 15 --out PATH]` | 1-call stateful rollup of app notifications, new SMS, call state, and health alerts (+ zero-token JSONL watcher) |
-| `mirror [--bind 127.0.0.1] [--port 8787] [--fps 4] [--grid] [--interactive] [--allow-remote]` | Live loopback MJPEG browser viewer with `[ref]` overlays, coordinates & agent tap ripples |
+| `mirror [--bind 127.0.0.1] [--port 8787] [--fps 4..30] [--grid] [--interactive] [--allow-remote]` | Cross-platform live loopback MJPEG browser viewer (Android H.264/poll + iOS + Simulator) with `[ref]` overlays, coordinates, drag-to-swipe, nav keys, and `/tap`, `/swipe`, `/key`, `/type` |
 | `screen [-i\|--interactive] [--diff] [--session S] [--ocr\|--ocr-auto] [--max-elements N\|--all] [--shot PATH]` | Compact UI tree (`[epoch.n]`) + interactive-only filter + optional OCR + delta diffs |
 | `tap <ref\|x,y> [--long MS] [--double] [--verify/--no-verify] [--strict-bounds] [--after]` | Tap or long-press verified ref or coordinates (+ optional inline post-action diff) |
 | `hold <ref\|x,y> [--ms 1000] [--verify/--no-verify] [--after]` | Dedicated press-and-hold gesture (+ optional inline post-action diff) |
@@ -340,13 +340,14 @@ Global options (before subcommand): `-s/--serial <serial_udid_or_alias>`, `--pla
 | `msg <whatsapp\|telegram> <target> [text]` | Open prefilled WhatsApp (E.164) or Telegram (`tg://resolve`) chats pinned to the app |
 | `browser <open\|tabs\|text\|html\|eval\|cdp>` | Direct real mobile Chrome control & DOM/JS extraction over ADB CDP + loopback CDP bridge |
 | `tunnel <add --allow-wildcard\|list\|remove\|clear>` | Managed `adb reverse --no-rebind` tunnels from phone ports to host dev servers |
-| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (26 strictly validated tools) |
+| `mcp` | Opt-in stdio JSON-RPC 2.0 MCP server (27 strictly validated tools) |
 | `read-list [--direction down\|up] [--max-screens 5] [--max-items 200]` | Scroll a list and collect overlap-deduplicated items in one call |
 | `batch <file\|-> [--continue-on-error]` | Execute a validated JSON sequence of up to 100 steps (including `scroll_to` & `assert`) under one device lock |
 | `macro <start\|status\|stop\|run>` | Record CLI commands to JSON and replay them deterministically with zero LLM turns |
 | `swipe [--after]` / `drag` / `scroll [--after]` | Touch gestures and directional scrolling (+ optional inline post-action diff) |
 | `type <text> [--ref R] [--clear] [--enter] [--allow-ascii-fallback] [--after]` | Clipboard-free Unicode/emoji typing via `AdbKeyboard` (+ optional inline post-action diff) |
 | `key <home\|back\|enter\|recents\|power\|volup\|voldown\|KEYCODE_*> [--after]` | Press hardware/navigation key (+ optional inline post-action diff) |
+| `shade <open\|close>` | Expand or collapse the notification shade (Android `cmd statusbar` / iOS edge swipe) |
 | `open <uri> [--mime M] [--pkg P]` | Open URL, deep link, or `content://` URI via `ACTION_VIEW` |
 | `share [file] [--to PKG] [--text S] [--mime M]` | Push via MediaStore and share media/text straight into an app (`ACTION_SEND`) |
 | `popup dismiss [--policy allow\|deny\|dismiss] [--max 3] [--dry-run]` | Safely dismiss Android permission controllers and modal nag dialogs |
@@ -359,7 +360,7 @@ Global options (before subcommand): `-s/--serial <serial_udid_or_alias>`, `--pla
 | `notifications [--max 30] [--pkg P] [--redact]` | Read active posted notifications |
 | `clipboard <get\|set>` | Explicit opt-in clipboard get/set |
 | `rotate <auto\|portrait\|landscape\|0\|90\|180\|270>` / `theme <light\|dark\|auto>` | Orientation & dark/light mode switching with readback |
-| `net <status\|wifi\|data\|offline\|online\|reset>` | Inspect or simulate Wi-Fi, mobile data, and offline mode (guards wireless ADB) |
+| `net <status\|wifi\|data\|offline\|online\|reset>` | Inspect Wi-Fi, mobile data, and structured VPN state (`vpn_active`, `vpn_pkg`, `vpn_session`, `vpn_region`, `vpn_interface` on Android/iOS/Simulator) or toggle Android network modes (guards wireless ADB) |
 | `battery <status\|set\|reset>` | Inspect or mock battery level/charging state for QA without root |
 | `session <start\|status\|stop>` | Managed QA bundle (`video.mp4`, `vitals.json`, `crashes.json`, `logs.txt`, `summary.json`) |
 | `logs <pkg> [--since 60] [--lines 120] [--level I] [--crash-only] [--strict-attribution]` | Multi-process + Java/native crash + ANR attributed `logcat` |

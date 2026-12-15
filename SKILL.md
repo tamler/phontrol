@@ -55,7 +55,7 @@ Use `phontrol` to operate dedicated Android phones, iPhones, and iOS Simulators 
 ## Common Workflows
 
 - **Game testing, live mirror & rolling dashcam (Unity/Godot/Vulkan):**
-  - Open a local live viewer with `[ref]` boxes and agent tap ripples: `phontrol mirror --port 8787` (loopback read-only by default; add `--interactive` for token-authenticated click-to-tap).
+  - Open a cross-platform live viewer (Android H.264/poll, iPhone CoreDevice, iOS Simulator) with `[ref]` boxes and agent tap ripples: `phontrol mirror --port 8787 --fps 15` (loopback read-only by default; add `--interactive` for token-authenticated `/tap`, `/swipe`, `/key`, `/type`, and drag-to-swipe).
   - Capture a rolling crash dashcam (works when `gfxinfo` has 0 frames, catches Java + native crashes): `phontrol dashcam ./dash --pkg com.studio.game --buffer-secs 30 --duration 120 --stop-on-crash`.
   - Managed QA bundle: `phontrol session start ./qa-run --pkg com.studio.game --record` → run test → `phontrol session stop`.
   - Simulate conditions without root: `phontrol net offline` / `phontrol net reset`, `phontrol battery set --level 15 --unplug` / `phontrol battery reset`.
@@ -76,5 +76,5 @@ Use `phontrol` to operate dedicated Android phones, iPhones, and iOS Simulators 
 - **Wireless/Tailscale & general controls:**
   - `phontrol wifi enable --tailscale` selects the phone's `tailscale0` (`100.64.0.0/10`) IP (return to USB with `phontrol wifi disable`).
   - `phontrol rotate <portrait|landscape|auto>`, `phontrol theme <light|dark|auto>`, `phontrol clipboard get|set`, `phontrol open <url|deeplink>`.
-  - Target a specific phone with `-s <serial_udid_or_alias>` (`PHONTROL_SERIAL`) or `--platform <android|ios|ios-sim>` (`PHONTROL_PLATFORM`); manage aliases with `phontrol alias set|list|remove`; pass `--json` to any command for a machine-readable envelope; `phontrol mcp` exposes an opt-in stdio MCP server for MCP-only clients.
+  - Target a specific phone with `-s <serial_udid_or_alias>` (`PHONTROL_SERIAL`) or `--platform <android|ios|ios-sim>` (`PHONTROL_PLATFORM`); manage aliases with `phontrol alias set|list|remove` (custom `--state-dir` automatically falls back to global `aliases.json` on lookup); inspect structured VPN state with `phontrol net status --json`; open/close the notification shade with `phontrol shade open|close`; pass `--json` to any command for a machine-readable envelope; `phontrol mcp` exposes an opt-in stdio MCP server for MCP-only clients.
   - If a ref fails with exit code `2` (`stale_ref`), re-run `phontrol screen` and use the fresh ref.

@@ -14,16 +14,7 @@ use crate::screen::{Element, ScreenSnapshot};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-pub fn resolve_state_dir(override_dir: Option<&Path>) -> PathBuf {
-    if let Some(p) = override_dir {
-        return p.to_path_buf();
-    }
-    if let Ok(env) = std::env::var("PHONTROL_STATE_DIR") {
-        let trimmed = env.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
+pub fn default_global_state_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
@@ -35,6 +26,19 @@ pub fn resolve_state_dir(override_dir: Option<&Path>) -> PathBuf {
         .join(".local")
         .join("state")
         .join("phontrol")
+}
+
+pub fn resolve_state_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(p) = override_dir {
+        return p.to_path_buf();
+    }
+    if let Ok(env) = std::env::var("PHONTROL_STATE_DIR") {
+        let trimmed = env.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    default_global_state_dir()
 }
 
 pub fn resolve_cache_dir() -> PathBuf {
@@ -290,6 +294,49 @@ pub fn load_aliases(state_dir: &Path) -> Result<BTreeMap<String, AliasEntry>> {
         )
     })?;
     Ok(parsed.0)
+}
+
+/// Load aliases from `state_dir`, merging missing keys from each directory in `fallback_dirs`
+/// in priority order (custom `state_dir` entries always win on conflict).
+pub fn load_aliases_with_fallback_dirs(
+    state_dir: &Path,
+    fallback_dirs: &[PathBuf],
+) -> Result<BTreeMap<String, AliasEntry>> {
+    let mut aliases = load_aliases(state_dir)?;
+    for dir in fallback_dirs {
+        if dir == state_dir {
+            continue;
+        }
+        if let Ok(global_aliases) = load_aliases(dir) {
+            for (k, v) in global_aliases {
+                aliases.entry(k).or_insert(v);
+            }
+        }
+    }
+    Ok(aliases)
+}
+
+/// Load aliases from `state_dir`, falling back to the default global `aliases.json`
+/// for any alias name not defined in `state_dir` (unless `PHONTROL_NO_GLOBAL_ALIASES=1`).
+/// Custom `state_dir` entries always take precedence on conflict.
+pub fn load_aliases_with_fallback(state_dir: &Path) -> Result<BTreeMap<String, AliasEntry>> {
+    let disable_fallback = std::env::var("PHONTROL_NO_GLOBAL_ALIASES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if disable_fallback {
+        return load_aliases(state_dir);
+    }
+
+    let mut fallback_dirs = Vec::new();
+    let env_default = resolve_state_dir(None);
+    if env_default != state_dir {
+        fallback_dirs.push(env_default);
+    }
+    let global_default = default_global_state_dir();
+    if global_default != state_dir && !fallback_dirs.contains(&global_default) {
+        fallback_dirs.push(global_default);
+    }
+    load_aliases_with_fallback_dirs(state_dir, &fallback_dirs)
 }
 
 pub fn save_aliases(state_dir: &Path, aliases: &BTreeMap<String, AliasEntry>) -> Result<()> {

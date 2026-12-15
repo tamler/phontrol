@@ -143,6 +143,18 @@ pub fn mcp_tools_schema() -> Value {
             }
         },
         {
+            "name": "phontrol_shade",
+            "description": "Open or close the notification shade (Android statusbar / iOS top-edge swipe).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "action": { "type": "string", "enum": ["open", "close"] }
+                }
+            }
+        },
+        {
             "name": "phontrol_open",
             "description": "Open a URL, deep link, or content URI via ACTION_VIEW.",
             "inputSchema": {
@@ -426,6 +438,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "phontrol_type",
     "phontrol_scroll",
     "phontrol_key",
+    "phontrol_shade",
     "phontrol_open",
     "phontrol_share",
     "phontrol_wait",
@@ -650,6 +663,13 @@ fn dispatch_mcp_tool(
         "phontrol_key" => (|| -> std::result::Result<_, String> {
             let key = req_str(obj, "key")?.to_string();
             Ok(json!({ "key": key }))
+        })(),
+        "phontrol_shade" => (|| -> std::result::Result<_, String> {
+            let action = req_str(obj, "action")?.to_ascii_lowercase();
+            if action != "open" && action != "close" {
+                return Err("phontrol_shade `action` must be 'open' or 'close'.".into());
+            }
+            Ok(json!({ "action": action }))
         })(),
         "phontrol_open" => (|| -> std::result::Result<_, String> {
             let uri = req_str(obj, "uri")?.to_string();
@@ -1102,7 +1122,8 @@ fn dispatch_mcp_tool(
                 v["direction"].as_str().unwrap_or("down"),
                 v["distance"].as_f64().unwrap_or(0.6),
             ),
-            "phontrol_key" => ios_drv.key(v["name"].as_str().unwrap()),
+            "phontrol_key" => ios_drv.key(v["key"].as_str().unwrap()),
+            "phontrol_shade" => ios_drv.shade(v["action"].as_str() == Some("open")),
             "phontrol_open" => ios_drv.open_uri(v["uri"].as_str().unwrap(), v["pkg"].as_str()),
             "phontrol_wait" => {
                 let any_texts: Vec<String> = v["any_text"]
@@ -1257,6 +1278,7 @@ fn dispatch_mcp_tool(
             350,
         ),
         "phontrol_key" => drv.press_key(v["key"].as_str().unwrap()),
+        "phontrol_shade" => drv.shade(v["action"].as_str() == Some("open")),
         "phontrol_open" => {
             let uri = v["uri"].as_str().unwrap();
             adb.open_uri(
