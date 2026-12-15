@@ -52,8 +52,10 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 "${{ matrix.archive }}").Hash.ToLower()
           "$hash  ${{ matrix.archive }}" | Set-Content -Encoding ascii "${{ matrix.archive }}.sha256"
       - name: Upload to GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
-          TAG="${{ github.event.release.tag_name || inputs.tag }}"
-          gh release upload "$TAG" "${{ matrix.archive }}" "${{ matrix.archive }}.sha256" --clobber
+          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
