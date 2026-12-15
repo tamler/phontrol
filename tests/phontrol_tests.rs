@@ -4415,7 +4415,7 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
                 grid_step: 200,
                 interactive: true,
                 allow_remote: false,
-                duration_sec: Some(1.5),
+                duration_sec: Some(2.5),
             },
             listener,
             Some(tx),
@@ -4456,8 +4456,44 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
     assert!(html_resp.contains("200 OK"));
     assert!(html_resp.contains("overflow: hidden"));
     assert!(html_resp.contains("reconnectStream"));
+    assert!(html_resp.contains("'/stream?t=' + Date.now()"));
     assert!(html_resp.contains("addEventListener('wheel'"));
     assert!(html_resp.contains("id=\"typeForm\""));
+
+    // Stream disconnect reaping (CLOSE_WAIT prevention) & zero-503 oldest-client eviction
+    let open_stream = |idx: usize| -> TcpStream {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /stream?t={idx} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut hdr = [0u8; 128];
+        let n = s.read(&mut hdr).unwrap();
+        let head = String::from_utf8_lossy(&hdr[..n]);
+        assert!(head.contains("200 OK"), "stream {idx} failed: {head}");
+        s
+    };
+
+    // 1. Open and immediately drop 3 streams -> must be reaped quickly (active_streams == 0)
+    for i in 0..3 {
+        let s = open_stream(i);
+        drop(s);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    let st_after_drop = http_req("GET", "/state.json", None, "");
+    assert!(
+        st_after_drop.contains(r#""active_streams":0"#),
+        "expected closed streams reaped, got: {st_after_drop}"
+    );
+
+    // 2. Open 14 concurrent streams (> cap of 12) -> oldest evicted cleanly, zero 503s!
+    let mut held: Vec<TcpStream> = Vec::new();
+    for i in 10..24 {
+        held.push(open_stream(i));
+    }
+    drop(held);
 
     // Unauthorized swipe rejected
     let unauth = http_req(

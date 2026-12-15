@@ -2,6 +2,15 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.11.3] - 2026-12-15
+
+### Fixed — Mirror Stream Disconnect Reaping & Zero-503 Oldest-Client Eviction
+- **Prompt `CLOSE_WAIT` reaping on `GET /stream` (`src/mirror.rs`):**
+  - Added a non-blocking TCP `peek()` peer-disconnect check every 100ms in the `/stream` loop so closed/reloaded browser tabs or half-closed proxy connections drop immediately even on static VFR H.264 screens instead of lingering in `CLOSE_WAIT`.
+- **Raised stream cap & oldest-client eviction (`src/mirror.rs`):**
+  - Raised `MAX_STREAM_CLIENTS` from 4 to 12 (`MAX_CONCURRENT_CONNS` 16 -> 32) and replaced hard `503 too many concurrent stream clients` rejections with oldest-client eviction via `StreamRegistry` (and exposed `active_streams` in `/state.json`).
+  - Changed `reconnectStream()` URL construction from backticks to single-quoted `'/stream?t=' + Date.now()` for clean compatibility with reverse-proxy HTML path rewriters.
+
 ## [0.11.2] - 2026-12-15
 
 ### Added & Fixed

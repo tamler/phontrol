@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,8 +22,8 @@ use crate::media::capture_pil_image;
 use crate::state::DeviceStateStore;
 use crate::vision::draw_grid_overlay;
 
-const MAX_CONCURRENT_CONNS: usize = 16;
-const MAX_STREAM_CLIENTS: usize = 4;
+const MAX_CONCURRENT_CONNS: usize = 32;
+const MAX_STREAM_CLIENTS: usize = 12;
 const MAX_HEADER_BYTES: usize = 8192;
 const MAX_HEADERS_COUNT: usize = 32;
 const MAX_BODY_BYTES: usize = 4096;
@@ -179,7 +180,7 @@ function reconnectStream() {
   if (reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    img.src = `/stream?t=${Date.now()}`;
+    img.src = '/stream?t=' + Date.now();
     reconnectDelay = Math.min(2000, Math.round(reconnectDelay * 1.5));
   }, reconnectDelay);
 }
@@ -1087,12 +1088,96 @@ fn parse_http_request(
     })
 }
 
+struct StreamRegistry {
+    next_id: AtomicU64,
+    active: Mutex<VecDeque<(u64, Arc<AtomicBool>)>>,
+}
+
+impl StreamRegistry {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            active: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Register a new `/stream` client; if at `MAX_STREAM_CLIENTS`, evict the oldest client
+    /// instead of failing the new tab/reload with 503.
+    fn register(&self, notify: &(Mutex<u64>, Condvar)) -> (u64, Arc<AtomicBool>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut evicted = false;
+        if let Ok(mut q) = self.active.lock() {
+            while q.len() >= MAX_STREAM_CLIENTS {
+                if let Some((_, old_cancel)) = q.pop_front() {
+                    old_cancel.store(true, Ordering::Relaxed);
+                    evicted = true;
+                }
+            }
+            q.push_back((id, cancel.clone()));
+        }
+        if evicted {
+            let (lock, cvar) = notify;
+            let _g = lock.lock();
+            cvar.notify_all();
+        }
+        (id, cancel)
+    }
+
+    fn unregister(&self, id: u64) {
+        if let Ok(mut q) = self.active.lock()
+            && let Some(pos) = q.iter().position(|(sid, _)| *sid == id)
+        {
+            q.remove(pos);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.active.lock().map(|q| q.len()).unwrap_or(0)
+    }
+}
+
+struct StreamRegGuard {
+    registry: Arc<StreamRegistry>,
+    id: u64,
+}
+
+impl Drop for StreamRegGuard {
+    fn drop(&mut self) {
+        self.registry.unregister(self.id);
+    }
+}
+
+/// Non-blocking TCP FIN/RST check so closed/reloaded browser tabs or half-closed proxies are
+/// reaped within <=100ms even on a static VFR screen (preventing `CLOSE_WAIT` zombies).
+fn is_peer_closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut b = [0u8; 1];
+    let closed = match stream.peek(&mut b) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    };
+    let _ = stream.set_nonblocking(false);
+    closed
+}
+
 struct MirrorContext<B: MirrorBackend> {
     shared: Arc<RwLock<SharedMirrorState>>,
     frame_notify: Arc<(Mutex<u64>, Condvar)>,
     stop: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
-    active_streams: Arc<AtomicUsize>,
+    streams: Arc<StreamRegistry>,
     backend: Arc<B>,
     store: DeviceStateStore,
     bind: String,
@@ -1346,6 +1431,7 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                 "fps": fps,
                 "frame_age_ms": frame_age_ms,
                 "stale": stale,
+                "active_streams": ctx.streams.count(),
                 "interactive": ctx.interactive,
                 "refs": refs,
                 "events": events,
@@ -1360,19 +1446,11 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
             );
         }
         ("GET", "/stream") => {
-            let prev = ctx.active_streams.fetch_add(1, Ordering::AcqRel);
-            if prev >= MAX_STREAM_CLIENTS {
-                ctx.active_streams.fetch_sub(1, Ordering::AcqRel);
-                write_http_response(
-                    &mut stream,
-                    "503 Service Unavailable",
-                    "text/plain",
-                    "",
-                    b"too many concurrent stream clients",
-                );
-                return;
-            }
-            let _stream_guard = AtomicDecrement(ctx.active_streams.clone());
+            let (stream_id, cancel) = ctx.streams.register(&ctx.frame_notify);
+            let _stream_guard = StreamRegGuard {
+                registry: ctx.streams.clone(),
+                id: stream_id,
+            };
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
             if stream.write_all(hdr.as_bytes()).is_err() {
                 return;
@@ -1380,7 +1458,10 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
             let mut last_seq = 0u64;
             let mut last_sent = Instant::now();
             let (lock, cvar) = &*ctx.frame_notify;
-            while !ctx.stop.load(Ordering::Relaxed) {
+            while !ctx.stop.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                if is_peer_closed(&stream) {
+                    break;
+                }
                 let keepalive_due =
                     last_seq > 0 && last_sent.elapsed().as_secs_f64() >= STREAM_KEEPALIVE_SECS;
                 let maybe = ctx.shared.read().ok().and_then(|s| {
@@ -1405,8 +1486,11 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                         break;
                     }
                 } else if let Ok(guard) = lock.lock() {
-                    if *guard == last_seq {
-                        let _ = cvar.wait_timeout(guard, Duration::from_millis(200));
+                    if *guard == last_seq
+                        && !cancel.load(Ordering::Relaxed)
+                        && !ctx.stop.load(Ordering::Relaxed)
+                    {
+                        let _ = cvar.wait_timeout(guard, Duration::from_millis(100));
                     }
                 } else {
                     thread::sleep(Duration::from_millis(20));
@@ -1772,14 +1856,14 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
     let frame_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let active_streams = Arc::new(AtomicUsize::new(0));
+    let streams = Arc::new(StreamRegistry::new());
 
     let ctx = Arc::new(MirrorContext {
         shared: shared.clone(),
         frame_notify: frame_notify.clone(),
         stop: stop.clone(),
         active_conns: active_conns.clone(),
-        active_streams,
+        streams,
         backend: backend.clone(),
         store: store.clone(),
         bind: cfg.bind.clone(),
