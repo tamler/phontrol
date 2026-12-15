@@ -1045,7 +1045,12 @@ fn test_diagnostics_session_batch_macro_and_skill() {
 fn test_cli_binary_smoke() {
     let bin = env!("CARGO_BIN_EXE_phontrol");
     let help = Command::new(bin).arg("--help").output().unwrap();
-    assert!(help.status.success());
+    assert!(
+        help.status.success(),
+        "phontrol --help failed: status={:?} stderr={}",
+        help.status,
+        String::from_utf8_lossy(&help.stderr)
+    );
     let help_out = String::from_utf8_lossy(&help.stdout);
     for cmd in [
         "setup",

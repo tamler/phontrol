@@ -1,5 +1,7 @@
+#[cfg(target_os = "macos")]
 use std::io::Write;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
@@ -10,10 +12,10 @@ fn run_simctl(args: &[&str]) -> Result<Vec<u8>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = args;
-        return Err(PhontrolError::device(
+        Err(PhontrolError::device(
             "unsupported_platform",
             "iOS Simulators are only available on macOS with Xcode installed.",
-        ));
+        ))
     }
     #[cfg(target_os = "macos")]
     {
@@ -90,10 +92,10 @@ pub fn sim_clipboard_set(udid: &str, text: &str) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (udid, text);
-        return Err(PhontrolError::device(
+        Err(PhontrolError::device(
             "unsupported_platform",
             "iOS Simulators are only available on macOS with Xcode installed.",
-        ));
+        ))
     }
     #[cfg(target_os = "macos")]
     {
