@@ -4450,6 +4450,12 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
     assert!(state_resp.contains("200 OK"), "{state_resp}");
     assert!(state_resp.contains(r#""platform":"ios""#), "{state_resp}");
     assert!(state_resp.contains(r#""transport":"poll""#), "{state_resp}");
+    assert!(state_resp.contains(r#""seq":"#), "{state_resp}");
+
+    let html_resp = http_req("GET", "/", None, "");
+    assert!(html_resp.contains("200 OK"));
+    assert!(html_resp.contains("overflow: hidden"));
+    assert!(html_resp.contains("reconnectStream"));
 
     // Unauthorized swipe rejected
     let unauth = http_req(

@@ -27,6 +27,7 @@ const MAX_HEADER_BYTES: usize = 8192;
 const MAX_HEADERS_COUNT: usize = 32;
 const MAX_BODY_BYTES: usize = 4096;
 const FRAME_STALE_SECS: f64 = 5.0;
+const STREAM_KEEPALIVE_SECS: f64 = 2.5;
 
 const MIRROR_HTML_TEMPLATE: &str = r##"<!doctype html>
 <html lang="en">
@@ -36,29 +37,31 @@ const MIRROR_HTML_TEMPLATE: &str = r##"<!doctype html>
 <title>phontrol mirror</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
   body {
     background: radial-gradient(circle at 20% 10%, #111c33 0%, #070b14 65%);
     color: #e2e8f0;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-    min-height: 100vh;
+    height: 100vh;
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 18px;
-    gap: 14px;
+    padding: 10px 14px;
+    gap: 10px;
   }
   .bar {
+    flex: 0 0 auto;
     width: 100%;
     max-width: 960px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 10px;
     background: rgba(15, 23, 42, 0.82);
     border: 1px solid #1e293b;
     border-radius: 12px;
-    padding: 10px 16px;
+    padding: 8px 14px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 13px;
   }
@@ -72,24 +75,38 @@ const MIRROR_HTML_TEMPLATE: &str = r##"<!doctype html>
   .btn.hidden { display: none; }
   label { display: flex; align-items: center; gap: 6px; cursor: pointer; color: #cbd5e1; }
   .stage {
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+    max-width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     position: relative;
-    border-radius: 22px;
-    padding: 10px;
+    border-radius: 20px;
+    padding: 8px;
     background: #0b1120;
     border: 2px solid #24324a;
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
   }
   .viewport {
     position: relative;
-    display: inline-block;
-    border-radius: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    max-width: 100%;
+    border-radius: 12px;
     overflow: hidden;
     line-height: 0;
   }
   #stream {
     display: block;
-    max-height: calc(100vh - 130px);
-    max-width: calc(100vw - 60px);
+    max-height: 100%;
+    max-width: 100%;
+    width: auto;
+    height: auto;
+    object-fit: contain;
     user-select: none;
     -webkit-user-drag: none;
   }
@@ -143,6 +160,26 @@ const navBtns = [
 ];
 let devW = 720, devH = 1560, interactive = false, isStale = true, lastEventTs = 0;
 let dragStart = null;
+let reconnectDelay = 300;
+let reconnectTimer = null;
+
+function reconnectStream() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    img.src = `/stream?t=${Date.now()}`;
+    reconnectDelay = Math.min(2000, Math.round(reconnectDelay * 1.5));
+  }, reconnectDelay);
+}
+
+img.addEventListener('load', () => { reconnectDelay = 300; });
+img.addEventListener('error', () => { reconnectStream(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && (!img.complete || img.naturalWidth === 0)) {
+    reconnectDelay = 150;
+    reconnectStream();
+  }
+});
 
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
@@ -206,6 +243,9 @@ async function pollState() {
       }
     }
     svg.innerHTML = html;
+    if (!isStale && st.seq > 0 && img.naturalWidth === 0) {
+      reconnectStream();
+    }
   } catch (_) {}
 }
 
@@ -259,6 +299,7 @@ struct SharedMirrorState {
     fps: f64,
     transport: String,
     last_frame_at: Option<Instant>,
+    last_healthy_at: Option<Instant>,
 }
 
 /// Platform-agnostic live mirror backend (Android ADB / physical iPhone CoreDevice / iOS Simulator).
@@ -462,6 +503,13 @@ impl<A: AdbClient + Clone + Send + Sync + 'static> MirrorBackend for AndroidMirr
             .clamp(2, 31)
             .to_string();
         let min_frame_gap = Duration::from_secs_f64(1.0 / cfg.fps.clamp(1, 30) as f64);
+        // Android 13+ (API >= 33) supports `--time-limit 0` (unlimited, avoiding 180s restarts).
+        let sdk_int = self
+            .adb
+            .getprop(&self.dev.serial, "ro.build.version.sdk", 3.0)
+            .parse::<u32>()
+            .unwrap_or(0);
+        let time_limit = if sdk_int >= 33 { "0" } else { "180" };
 
         let mut total_emitted = 0usize;
         while !stop.load(Ordering::Relaxed) {
@@ -481,7 +529,7 @@ impl<A: AdbClient + Clone + Send + Sync + 'static> MirrorBackend for AndroidMirr
                     "screenrecord",
                     "--output-format=h264",
                     "--time-limit",
-                    "180",
+                    time_limit,
                     "--size",
                     &size_arg,
                     "--bit-rate",
@@ -507,10 +555,14 @@ impl<A: AdbClient + Clone + Send + Sync + 'static> MirrorBackend for AndroidMirr
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-flags",
+                    "low_delay",
                     "-probesize",
                     "32768",
                     "-analyzeduration",
                     "100000",
+                    "-threads",
+                    "1",
                     "-f",
                     "h264",
                     "-i",
@@ -519,6 +571,8 @@ impl<A: AdbClient + Clone + Send + Sync + 'static> MirrorBackend for AndroidMirr
                     "passthrough",
                     "-strict",
                     "unofficial",
+                    "-flush_packets",
+                    "1",
                     "-f",
                     "mjpeg",
                     "-q:v",
@@ -553,6 +607,8 @@ impl<A: AdbClient + Clone + Send + Sync + 'static> MirrorBackend for AndroidMirr
             let ff_w = ff_handle.clone();
             let killer = thread::spawn(move || {
                 let mut ticks = 0u32;
+                // Mark stream healthy immediately on segment start.
+                hb_w();
                 while !seg_done_w.load(Ordering::Relaxed) {
                     if stop_w.load(Ordering::Relaxed) {
                         if let Ok(mut c) = adb_w.lock() {
@@ -565,8 +621,8 @@ impl<A: AdbClient + Clone + Send + Sync + 'static> MirrorBackend for AndroidMirr
                     }
                     thread::sleep(Duration::from_millis(50));
                     ticks += 1;
-                    if ticks.is_multiple_of(40) {
-                        // Refresh freshness while stream is alive on static screens.
+                    if ticks.is_multiple_of(10) {
+                        // Refresh freshness every 500ms while stream is alive on static VFR screens.
                         hb_w();
                     }
                 }
@@ -1052,9 +1108,8 @@ fn validate_interactive_post<B: MirrorBackend>(
         .read()
         .ok()
         .map(|s| {
-            let stale = s
-                .last_frame_at
-                .is_none_or(|t| t.elapsed().as_secs_f64() > FRAME_STALE_SECS);
+            let health_ts = s.last_healthy_at.or(s.last_frame_at);
+            let stale = health_ts.is_none_or(|t| t.elapsed().as_secs_f64() > FRAME_STALE_SECS);
             (s.device_width, s.device_height, stale)
         })
         .unwrap_or((0, 0, true));
@@ -1132,7 +1187,8 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
         return;
     }
 
-    match (req.method.as_str(), req.path.as_str()) {
+    let req_path = req.path.split('?').next().unwrap_or(req.path.as_str());
+    match (req.method.as_str(), req_path) {
         ("GET", "/") => {
             let injected_token = if ctx.interactive {
                 ctx.control_token.as_str()
@@ -1168,14 +1224,17 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
             write_http_response(&mut stream, "200 OK", "image/jpeg", "", &jpeg);
         }
         ("GET", "/state.json") => {
-            let (dw, dh, app, fps, transport, frame_age_ms, stale) = ctx
+            let (seq, dw, dh, app, fps, transport, frame_age_ms, stale) = ctx
                 .shared
                 .read()
                 .ok()
                 .map(|s| {
                     let age = s.last_frame_at.map(|t| t.elapsed().as_secs_f64());
-                    let stale = age.is_none_or(|a| a > FRAME_STALE_SECS);
+                    let health_ts = s.last_healthy_at.or(s.last_frame_at);
+                    let stale =
+                        health_ts.is_none_or(|t| t.elapsed().as_secs_f64() > FRAME_STALE_SECS);
                     (
+                        s.seq,
                         s.device_width,
                         s.device_height,
                         s.app_pkg.clone(),
@@ -1185,7 +1244,7 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                         stale,
                     )
                 })
-                .unwrap_or((0, 0, String::new(), 0.0, String::new(), None, true));
+                .unwrap_or((0, 0, 0, String::new(), 0.0, String::new(), None, true));
 
             // Strictly non-mutating read of refs.json, filtered to latest generation + current app.
             let refs: Vec<Value> = ctx
@@ -1223,6 +1282,7 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                 "serial": ctx.backend.serial(),
                 "platform": ctx.backend.platform(),
                 "transport": transport,
+                "seq": seq,
                 "device_width": dw,
                 "device_height": dh,
                 "app_pkg": app,
@@ -1261,10 +1321,13 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                 return;
             }
             let mut last_seq = 0u64;
+            let mut last_sent = Instant::now();
             let (lock, cvar) = &*ctx.frame_notify;
             while !ctx.stop.load(Ordering::Relaxed) {
+                let keepalive_due =
+                    last_seq > 0 && last_sent.elapsed().as_secs_f64() >= STREAM_KEEPALIVE_SECS;
                 let maybe = ctx.shared.read().ok().and_then(|s| {
-                    if s.seq != last_seq && !s.jpeg.is_empty() {
+                    if !s.jpeg.is_empty() && (s.seq != last_seq || keepalive_due) {
                         Some((s.seq, s.jpeg.clone()))
                     } else {
                         None
@@ -1272,6 +1335,7 @@ fn handle_client<B: MirrorBackend>(mut stream: TcpStream, ctx: Arc<MirrorContext
                 });
                 if let Some((seq, jpeg)) = maybe {
                     last_seq = seq;
+                    last_sent = Instant::now();
                     let part_hdr = format!(
                         "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                         jpeg.len()
@@ -1706,6 +1770,7 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
             }
             if let Ok(jpeg) = encode_jpeg(&out_img, cap_cfg.quality) {
                 if let Ok(mut st) = cap_shared.write() {
+                    let now = Instant::now();
                     st.jpeg = jpeg;
                     st.seq = 1;
                     st.device_width = dw;
@@ -1713,7 +1778,8 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
                     st.app_pkg = cached_app.clone();
                     st.fps = 1.0;
                     st.transport = "poll".to_string();
-                    st.last_frame_at = Some(Instant::now());
+                    st.last_frame_at = Some(now);
+                    st.last_healthy_at = Some(now);
                 }
                 notify_seq(1);
             }
@@ -1745,6 +1811,7 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
                     st.transport = "h264".to_string();
                     st.fps = (st.fps * 0.7 + (1.0 / dt).min(fps_cap) * 0.3).min(fps_cap);
                     st.last_frame_at = Some(now);
+                    st.last_healthy_at = Some(now);
                     st.seq
                 } else {
                     0
@@ -1781,7 +1848,7 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
                 };
                 if let Ok(mut st) = hb_shared.write() {
                     st.transport = "h264".to_string();
-                    st.last_frame_at = Some(Instant::now());
+                    st.last_healthy_at = Some(Instant::now());
                     if let Some(app) = updated_app {
                         st.app_pkg = app;
                     }
@@ -1835,6 +1902,7 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
                     seq += 1;
                     let dt = t0.elapsed().as_secs_f64().max(0.001);
                     if let Ok(mut st) = cap_shared.write() {
+                        let now = Instant::now();
                         st.jpeg = jpeg;
                         st.seq = seq;
                         st.device_width = dw;
@@ -1842,7 +1910,8 @@ pub fn run_mirror_on_listener_with_backend<B: MirrorBackend>(
                         st.app_pkg = cached_app.clone();
                         st.fps = (1.0 / dt).min(cap_cfg.fps as f64);
                         st.transport = "poll".to_string();
-                        st.last_frame_at = Some(Instant::now());
+                        st.last_frame_at = Some(now);
+                        st.last_healthy_at = Some(now);
                     }
                     notify_seq(seq);
                 }

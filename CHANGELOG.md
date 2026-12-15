@@ -2,6 +2,18 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.11.1] - 2026-12-15
+
+### Fixed & Improved — Low-Latency Mirror Streaming, VFR Stale Tolerance & Zero-Scroll Viewer
+- **Low-latency Android H.264 -> MJPEG pipeline (`src/mirror.rs`):**
+  - Added `-flags low_delay -threads 1 -flush_packets 1` alongside FFmpeg-8-safe `-probesize 32768 -analyzeduration 100000 -fps_mode passthrough -strict unofficial` (eliminating multi-frame H.264 decoder reorder buffering and cutting action-to-JPEG latency nearly in half while avoiding FFmpeg 8's `-fflags nobuffer` H.264 probe failure).
+  - Automatically uses `screenrecord --time-limit 0` on Android 13+ (`ro.build.version.sdk >= 33`) to eliminate 180s segment restarts (falling back to `--time-limit 180` on Android <=12).
+- **Static VFR screens never lock out clicks (`src/mirror.rs`):**
+  - Separated stream health (`last_healthy_at`, refreshed every 500ms while `screenrecord` is alive) from `last_frame_at` (`frame_age_ms`), so static VFR screens no longer flip `stale: true` or reject interactive `/tap`/`/swipe`/`/key`/`/type` calls, while dead/disconnected devices still fail closed after 5s.
+  - Added 2.5s MJPEG keepalive frame re-emission on `GET /stream` (supporting query-string cache-busters like `/stream?t=...`) and exposed `"seq"` in `/state.json`.
+- **Built-in viewer polish (`src/mirror.rs`):**
+  - Made the built-in viewer zero-scroll (`height: 100%; overflow: hidden;` flex viewport) and added automatic `/stream` reconnect on `error`, tab resume, or stalled frame load.
+
 ## [0.11.0] - 2026-12-15
 
 ### Added — Layer-1 Parity: Structured VPN State, Global Alias Fallback, Shade Primitive & Cross-Platform High-FPS Mirror
