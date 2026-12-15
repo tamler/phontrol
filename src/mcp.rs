@@ -13,7 +13,7 @@ use crate::digest::{DigestOptions, parse_pkg_filters, run_digest, validate_diges
 use crate::doctor::run_doctor_with_state_dir;
 use crate::driver::PhoneDriver;
 use crate::errors::{PhontrolError, Result};
-use crate::intents::share_content;
+use crate::intents::share_content_with_component;
 use crate::notifications::wait_for_otp;
 use crate::popups::dismiss_popups;
 use crate::state::{DeviceStateStore, resolve_state_dir};
@@ -177,6 +177,7 @@ pub fn mcp_tools_schema() -> Value {
                     "serial": { "type": "string" },
                     "file_path": { "type": "string" },
                     "to": { "type": "string" },
+                    "component": { "type": "string" },
                     "text": { "type": "string" },
                     "mime": { "type": "string" }
                 }
@@ -680,12 +681,15 @@ fn dispatch_mcp_tool(
         "phontrol_share" => (|| -> std::result::Result<_, String> {
             let fp = opt_str(obj, "file_path")?.map(ToString::to_string);
             let to = opt_str(obj, "to")?.map(ToString::to_string);
+            let component = opt_str(obj, "component")?.map(ToString::to_string);
             let text = opt_str(obj, "text")?.map(ToString::to_string);
             let mime = opt_str(obj, "mime")?.map(ToString::to_string);
             if fp.is_none() && text.is_none() {
                 return Err("phontrol_share requires `file_path` and/or `text`.".into());
             }
-            Ok(json!({ "file_path": fp, "to": to, "text": text, "mime": mime }))
+            Ok(
+                json!({ "file_path": fp, "to": to, "component": component, "text": text, "mime": mime }),
+            )
         })(),
         "phontrol_wait" => (|| -> std::result::Result<_, String> {
             let text = opt_str(obj, "text")?.map(ToString::to_string);
@@ -1292,12 +1296,13 @@ fn dispatch_mcp_tool(
         }
         "phontrol_share" => {
             let fp = v["file_path"].as_str().map(PathBuf::from);
-            share_content(
+            share_content_with_component(
                 &adb,
                 &dev.serial,
                 fp.as_deref(),
-                v["to"].as_str(),
                 v["text"].as_str(),
+                v["to"].as_str(),
+                v["component"].as_str(),
                 v["mime"].as_str(),
                 None,
                 true,

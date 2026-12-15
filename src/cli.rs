@@ -33,7 +33,7 @@ use crate::errors::{EXIT_ERROR, EXIT_OK, PhontrolError, Result};
 use crate::fleet::{
     resolve_fleet_serials_with_aliases, run_fleet_exec, run_fleet_macro, run_fleet_status,
 };
-use crate::intents::share_content;
+use crate::intents::share_content_with_component;
 use crate::ios::DevicePlatform;
 use crate::macro_rec::{macro_record_step, macro_run, macro_start, macro_status, macro_stop};
 use crate::mcp::run_mcp_stdio;
@@ -631,6 +631,9 @@ pub struct ShareArgs {
     pub file_path: Option<PathBuf>,
     #[arg(long = "to")]
     pub to_pkg: Option<String>,
+    /// Explicit Android component target (`pkg/.Activity` or `pkg/full.Class`) to bypass ResolverActivity choosers.
+    #[arg(long)]
+    pub component: Option<String>,
     #[arg(long)]
     pub text: Option<String>,
     #[arg(long)]
@@ -3283,6 +3286,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let ShareArgs {
                 file_path,
                 to_pkg,
+                component,
                 text,
                 mime,
                 remote,
@@ -3291,12 +3295,13 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             } = args.as_ref();
             let (adb, dev, store) = make_driver(cli, 10.0)?;
             let _g = store.lock(lock_to)?;
-            let res = share_content(
+            let res = share_content_with_component(
                 &adb,
                 &dev.serial,
                 file_path.as_deref(),
                 text.as_deref(),
                 to_pkg.as_deref(),
+                component.as_deref(),
                 mime.as_deref(),
                 remote.as_deref(),
                 !no_overwrite,
@@ -3313,6 +3318,9 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             }
             if let Some(p) = to_pkg {
                 step["to"] = json!(p);
+            }
+            if let Some(c) = component {
+                step["component"] = json!(c);
             }
             if let Some(m) = mime {
                 step["mime"] = json!(m);

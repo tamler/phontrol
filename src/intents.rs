@@ -6,6 +6,39 @@ use crate::adb::{AdbClient, quote_shell_args, validate_package_name};
 use crate::errors::{PhontrolError, Result};
 use crate::media::{guess_mime, push_media};
 
+pub fn validate_component_name(component: &str) -> Result<(&str, &str)> {
+    let trimmed = component.trim();
+    let Some((pkg, activity)) = trimmed.split_once('/') else {
+        return Err(PhontrolError::validation(
+            "invalid_component",
+            format!(
+                "Invalid component {component:?}; expected <package>/<activity> (e.g. com.twitter.android/.ComposerActivity)."
+            ),
+        ));
+    };
+    if activity.contains('/') {
+        return Err(PhontrolError::validation(
+            "invalid_component",
+            format!("Invalid component {component:?}; expected a single '/' separator."),
+        ));
+    }
+    validate_package_name(pkg)?;
+    let valid_activity = !activity.is_empty()
+        && activity.len() <= 256
+        && !activity.starts_with('-')
+        && !activity.contains("..")
+        && activity
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'));
+    if !valid_activity {
+        return Err(PhontrolError::validation(
+            "invalid_component",
+            format!("Invalid Android activity name in component {component:?}."),
+        ));
+    }
+    Ok((pkg, activity))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn share_content(
     adb: &dyn AdbClient,
@@ -13,6 +46,35 @@ pub fn share_content(
     file_path: Option<&Path>,
     text: Option<&str>,
     to_pkg: Option<&str>,
+    mime: Option<&str>,
+    remote_path: Option<&str>,
+    overwrite: bool,
+    index_timeout: f64,
+    timeout_sec: f64,
+) -> Result<Value> {
+    share_content_with_component(
+        adb,
+        serial,
+        file_path,
+        text,
+        to_pkg,
+        None,
+        mime,
+        remote_path,
+        overwrite,
+        index_timeout,
+        timeout_sec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn share_content_with_component(
+    adb: &dyn AdbClient,
+    serial: &str,
+    file_path: Option<&Path>,
+    text: Option<&str>,
+    to_pkg: Option<&str>,
+    component: Option<&str>,
     mime: Option<&str>,
     remote_path: Option<&str>,
     overwrite: bool,
@@ -28,6 +90,23 @@ pub fn share_content(
     if let Some(p) = to_pkg {
         validate_package_name(p)?;
     }
+    let clean_component = component.map(str::trim).filter(|s| !s.is_empty());
+    let component_pkg = if let Some(comp) = clean_component {
+        let (comp_pkg, _) = validate_component_name(comp)?;
+        if let Some(p) = to_pkg
+            && p != comp_pkg
+        {
+            return Err(PhontrolError::validation(
+                "conflicting_share_target",
+                format!(
+                    "--to {p:?} conflicts with --component {comp:?} (package prefix {comp_pkg:?})."
+                ),
+            ));
+        }
+        Some(comp_pkg)
+    } else {
+        None
+    };
     if let Some(m) = mime
         && (m.contains('\0') || m.contains('\r') || m.contains('\n'))
     {
@@ -86,7 +165,10 @@ pub fn share_content(
         args.push("android.intent.extra.TEXT");
         args.push(t);
     }
-    if let Some(p) = to_pkg {
+    if let Some(comp) = clean_component {
+        args.push("-n");
+        args.push(comp);
+    } else if let Some(p) = to_pkg {
         args.push("-p");
         args.push(p);
     }
@@ -118,7 +200,8 @@ pub fn share_content(
 
     Ok(json!({
         "shared": true,
-        "to_package": to_pkg,
+        "to_package": to_pkg.or(component_pkg),
+        "component": clean_component,
         "mime": resolved_mime,
         "media_uri": media_uri,
         "remote_path": pushed_remote,

@@ -60,7 +60,7 @@ Use `phontrol` to operate dedicated Android phones, iPhones, and iOS Simulators 
   - Managed QA bundle: `phontrol session start ./qa-run --pkg com.studio.game --record` → run test → `phontrol session stop`.
   - Simulate conditions without root: `phontrol net offline` / `phontrol net reset`, `phontrol battery set --level 15 --unplug` / `phontrol battery reset`.
 - **Video / social uploads:**
-  - Share media & caption straight into an app via verified MediaStore `content://` URI: `phontrol share ./clip.mp4 --to com.zhiliaoapp.musically --text "caption #fyp"`.
+  - Share media & caption straight into an app via verified MediaStore `content://` URI: `phontrol share ./clip.mp4 --to com.zhiliaoapp.musically --text "caption #fyp"` (add `--component <pkg/.Activity>` when an app registers multiple `ACTION_SEND` receivers to bypass Android's chooser sheet).
   - Or push to gallery with `phontrol push /path/video.mp4 --gallery`, type Unicode/emoji captions via `phontrol type "..." --ref <epoch.n>`, and monitor `phontrol notifications`.
 - **Multi-phone fleets & zero-token macros:**
   - Record & replay flows: `phontrol macro start ./flow.json` → actions → `phontrol macro stop` → `phontrol macro run ./flow.json`.

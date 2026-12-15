@@ -2,6 +2,15 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.11.2] - 2026-12-15
+
+### Added & Fixed
+- **`phontrol share --component <pkg/.Activity>` (`src/intents.rs`, `src/cli.rs`, `src/batch.rs`, `src/mcp.rs`):**
+  - Added optional `--component <pkg/.Activity>` (and matching `component` field in `batch` and `phontrol_share` MCP) to pass `-n <component>` directly on `ACTION_SEND`, bypassing Android `ResolverActivity` chooser sheets when an app registers multiple share targets (e.g., Post vs Chat). Strictly validates component names and rejects conflicting `--to` / `--component` package prefixes.
+  - Fixed swapped `text` / `to` argument order in `phontrol_share` MCP dispatch.
+- **Interactive mirror viewer conveniences (`src/mirror.rs`):**
+  - Added debounced trackpad/mouse-wheel-to-swipe and an inline `Type to phone...` toolbar form wired to `POST /type`.
+
 ## [0.11.1] - 2026-12-15
 
 ### Fixed & Improved — Low-Latency Mirror Streaming, VFR Stale Tolerance & Zero-Scroll Viewer

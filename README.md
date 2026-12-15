@@ -293,7 +293,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 
 ## Support Matrix
 
-| Surface | Status in `v0.11.1` (Pure Rust) |
+| Surface | Status in `v0.11.2` (Pure Rust) |
 | --- | --- |
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (Android + iOS `usbmuxd` + Xcode Simulator + native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (Android + iOS `usbmuxd` + `tesseract` OCR fallback) |
@@ -349,7 +349,7 @@ Global options (before subcommand): `-s/--serial <serial_udid_or_alias>`, `--pla
 | `key <home\|back\|enter\|recents\|power\|volup\|voldown\|KEYCODE_*> [--after]` | Press hardware/navigation key (+ optional inline post-action diff) |
 | `shade <open\|close>` | Expand or collapse the notification shade (Android `cmd statusbar` / iOS edge swipe) |
 | `open <uri> [--mime M] [--pkg P]` | Open URL, deep link, or `content://` URI via `ACTION_VIEW` |
-| `share [file] [--to PKG] [--text S] [--mime M]` | Push via MediaStore and share media/text straight into an app (`ACTION_SEND`) |
+| `share [file] [--to PKG] [--component PKG/.ACT] [--text S] [--mime M]` | Push via MediaStore and share media/text straight into an app (`ACTION_SEND`; pass `--component` to bypass Android `ResolverActivity` choosers) |
 | `popup dismiss [--policy allow\|deny\|dismiss] [--max 3] [--dry-run]` | Safely dismiss Android permission controllers and modal nag dialogs |
 | `otp [--from S] [--pkg P] [--since-now] [--timeout 30]` | Extract 4–10 digit verification codes from active or incoming notifications |
 | `wait [--text S] [--any-text S]... [--gone S] [--pkg P] [--not-pkg P] [--settle] [--stable-frame\|--change] [--crop X,Y,W,H] [--ocr]` | Wait with monotonic deadline & window consistency (exit `3` on timeout) |

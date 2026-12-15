@@ -4507,4 +4507,66 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
     assert!(recorded.contains(&"swipe:10,20->100,200@180".to_string()));
     assert!(recorded.contains(&"key:home".to_string()));
     assert!(recorded.contains(&"type:hi:true".to_string()));
+
+    // 5. `phontrol share --component <pkg/.Activity>` validation & `-n` dispatch
+    use phontrol::intents::{share_content_with_component, validate_component_name};
+    assert_eq!(
+        validate_component_name("com.twitter.android/.ComposerActivity").unwrap(),
+        ("com.twitter.android", ".ComposerActivity")
+    );
+    assert_eq!(
+        validate_component_name("com.twitter.android/com.twitter.composer.ComposerActivity$Inner")
+            .unwrap(),
+        (
+            "com.twitter.android",
+            "com.twitter.composer.ComposerActivity$Inner"
+        )
+    );
+    assert!(validate_component_name("com.twitter.android").is_err());
+    assert!(validate_component_name("com.twitter.android/a/b").is_err());
+    assert!(validate_component_name("com.twitter.android/..bad").is_err());
+    assert!(validate_component_name("com.twitter.android/;rm").is_err());
+
+    let share_mock = MockAdb::new();
+    let res = share_content_with_component(
+        &share_mock,
+        "SER1",
+        None,
+        Some("Hello X"),
+        None,
+        Some("com.twitter.android/.ComposerActivity"),
+        None,
+        None,
+        true,
+        6.0,
+        15.0,
+    )
+    .unwrap();
+    assert_eq!(res["to_package"], "com.twitter.android");
+    assert_eq!(res["component"], "com.twitter.android/.ComposerActivity");
+    let share_cmds: Vec<String> = share_mock
+        .calls
+        .borrow()
+        .iter()
+        .map(|a| a.join(" "))
+        .collect();
+    assert!(share_cmds.iter().any(|c| c.contains("-n")
+        && c.contains("com.twitter.android/.ComposerActivity")
+        && !c.contains(" -p ")));
+
+    let conflict = share_content_with_component(
+        &share_mock,
+        "SER1",
+        None,
+        Some("Hello"),
+        Some("com.other.app"),
+        Some("com.twitter.android/.ComposerActivity"),
+        None,
+        None,
+        true,
+        6.0,
+        15.0,
+    )
+    .unwrap_err();
+    assert_eq!(conflict.code, "conflicting_share_target");
 }

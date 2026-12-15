@@ -8,7 +8,7 @@ use crate::adb::{validate_device_path, validate_package_name, validate_uri};
 use crate::conditions::{NET_MODES, battery_reset, battery_set, battery_status_code, net_set};
 use crate::driver::{PhoneDriver, Target, parse_coord, parse_target};
 use crate::errors::{PhontrolError, Result};
-use crate::intents::share_content;
+use crate::intents::{share_content_with_component, validate_component_name};
 use crate::popups::{MAX_DIALOGS_CAP, dismiss_popups};
 use crate::vision::{MAX_GRID_STEP, MIN_GRID_STEP, parse_crop_rect, parse_scales};
 
@@ -317,6 +317,17 @@ fn validate_step(idx: usize, action: &str, step: &Map<String, Value>) -> Result<
         }
         "open" => {
             validate_uri(require_str(idx, step, "uri")?)?;
+            if let Some(v) = step.get("component")
+                && !v.is_null()
+            {
+                let c = v.as_str().ok_or_else(|| {
+                    PhontrolError::validation(
+                        "invalid_batch_step",
+                        format!("Step {idx} (share): 'component' must be string."),
+                    )
+                })?;
+                validate_component_name(c)?;
+            }
             if let Some(v) = step.get("mime")
                 && !v.is_null()
             {
@@ -375,6 +386,17 @@ fn validate_step(idx: usize, action: &str, step: &Map<String, Value>) -> Result<
                     "invalid_batch_step",
                     format!("Step {idx} (share) requires 'file' and/or 'text'."),
                 ));
+            }
+            if let Some(v) = step.get("component")
+                && !v.is_null()
+            {
+                let c = v.as_str().ok_or_else(|| {
+                    PhontrolError::validation(
+                        "invalid_batch_step",
+                        format!("Step {idx} (share): 'component' must be string."),
+                    )
+                })?;
+                validate_component_name(c)?;
             }
             if let Some(v) = step.get("mime")
                 && !v.is_null()
@@ -892,12 +914,13 @@ fn dispatch_step(driver: &PhoneDriver<'_>, step: &Map<String, Value>) -> Result<
             )?;
             Ok(json!({ "uri": uri, "output": out }))
         }
-        "share" => share_content(
+        "share" => share_content_with_component(
             driver.adb,
             &driver.device.serial,
             step.get("file").and_then(Value::as_str).map(Path::new),
             step.get("text").and_then(Value::as_str),
             step.get("to").and_then(Value::as_str),
+            step.get("component").and_then(Value::as_str),
             step.get("mime").and_then(Value::as_str),
             step.get("remote").and_then(Value::as_str),
             step.get("overwrite")
