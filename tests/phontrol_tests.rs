@@ -4456,6 +4456,8 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
     assert!(html_resp.contains("200 OK"));
     assert!(html_resp.contains("overflow: hidden"));
     assert!(html_resp.contains("reconnectStream"));
+    assert!(html_resp.contains("addEventListener('wheel'"));
+    assert!(html_resp.contains("id=\"typeForm\""));
 
     // Unauthorized swipe rejected
     let unauth = http_req(

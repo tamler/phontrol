@@ -72,7 +72,10 @@ const MIRROR_HTML_TEMPLATE: &str = r##"<!doctype html>
   .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .btn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 3px 9px; font-family: inherit; font-size: 12px; cursor: pointer; }
   .btn:hover { background: #334155; }
-  .btn.hidden { display: none; }
+  .btn.hidden, .hidden { display: none; }
+  .type-form { display: inline-flex; align-items: center; gap: 6px; }
+  .type-input { background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 3px 8px; font-family: inherit; font-size: 12px; width: 150px; outline: none; }
+  .type-input:focus { border-color: #34d399; }
   label { display: flex; align-items: center; gap: 6px; cursor: pointer; color: #cbd5e1; }
   .stage {
     flex: 1 1 auto;
@@ -107,6 +110,7 @@ const MIRROR_HTML_TEMPLATE: &str = r##"<!doctype html>
     width: auto;
     height: auto;
     object-fit: contain;
+    touch-action: none;
     user-select: none;
     -webkit-user-drag: none;
   }
@@ -133,6 +137,10 @@ const MIRROR_HTML_TEMPLATE: &str = r##"<!doctype html>
       <button id="btnBack" class="btn hidden" type="button">Back</button>
       <button id="btnHome" class="btn hidden" type="button">Home</button>
       <button id="btnRecents" class="btn hidden" type="button">Recents</button>
+      <form id="typeForm" class="type-form hidden">
+        <input id="typeInput" class="type-input" type="text" placeholder="Type to phone..." autocomplete="off" />
+        <button class="btn" type="submit">Send</button>
+      </form>
       <label><input id="chkRefs" type="checkbox" checked /> [ref] overlay</label>
       <span id="coords" class="meta">@--,--</span>
     </div>
@@ -158,8 +166,12 @@ const navBtns = [
   [document.getElementById('btnHome'), 'home'],
   [document.getElementById('btnRecents'), 'recents'],
 ];
+const typeForm = document.getElementById('typeForm');
+const typeInput = document.getElementById('typeInput');
 let devW = 720, devH = 1560, interactive = false, isStale = true, lastEventTs = 0;
 let dragStart = null;
+let wheelAccX = 0, wheelAccY = 0, wheelTimer = null, wheelBusy = false;
+let shiftEnter = false;
 let reconnectDelay = 300;
 let reconnectTimer = null;
 
@@ -198,6 +210,18 @@ async function postControl(path, body) {
 for (const [btn, keyName] of navBtns) {
   btn.addEventListener('click', () => postControl('/key', { key: keyName }));
 }
+typeInput.addEventListener('keydown', (e) => {
+  shiftEnter = e.key === 'Enter' && e.shiftKey;
+});
+typeForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = typeInput.value;
+  if (!text) return;
+  const enter = !shiftEnter;
+  shiftEnter = false;
+  typeInput.value = '';
+  await postControl('/type', { text, enter });
+});
 
 async function pollState() {
   try {
@@ -211,6 +235,7 @@ async function pollState() {
     vp.classList.toggle('interactive', interactive && !isStale);
     dot.classList.toggle('stale', isStale);
     for (const [btn] of navBtns) btn.classList.toggle('hidden', !interactive);
+    typeForm.classList.toggle('hidden', !interactive);
     modeEl.textContent = interactive ? (isStale ? '(stale)' : '(interactive)') : '(read-only)';
     const plat = st.platform ? `[${st.platform}] ` : '';
     const tx = st.transport ? ` · ${st.transport}` : '';
@@ -281,6 +306,38 @@ img.addEventListener('pointerup', async (e) => {
     await postControl('/tap', { x: c.x, y: c.y });
   }
 });
+
+img.addEventListener('wheel', (e) => {
+  if (!interactive || isStale || !CONTROL_TOKEN) return;
+  e.preventDefault();
+  wheelAccX += e.deltaX;
+  wheelAccY += e.deltaY;
+  if (wheelTimer) return;
+  wheelTimer = setTimeout(async () => {
+    const dx = wheelAccX, dy = wheelAccY;
+    wheelAccX = 0; wheelAccY = 0; wheelTimer = null;
+    if (wheelBusy || (Math.abs(dx) < 8 && Math.abs(dy) < 8)) return;
+    wheelBusy = true;
+    try {
+      const cx = Math.floor(devW / 2), cy = Math.floor(devH / 2);
+      if (Math.abs(dy) >= Math.abs(dx)) {
+        const dist = Math.min(Math.floor(devH * 0.38), Math.max(Math.floor(devH * 0.14), Math.round(Math.abs(dy) * 1.4)));
+        const dir = dy > 0 ? 1 : -1;
+        const y1 = Math.min(devH - 8, Math.max(8, cy + dir * Math.floor(dist / 2)));
+        const y2 = Math.min(devH - 8, Math.max(8, cy - dir * Math.floor(dist / 2)));
+        await postControl('/swipe', { x1: cx, y1, x2: cx, y2, duration_ms: 220 });
+      } else {
+        const dist = Math.min(Math.floor(devW * 0.42), Math.max(Math.floor(devW * 0.18), Math.round(Math.abs(dx) * 1.4)));
+        const dir = dx > 0 ? 1 : -1;
+        const x1 = Math.min(devW - 8, Math.max(8, cx + dir * Math.floor(dist / 2)));
+        const x2 = Math.min(devW - 8, Math.max(8, cx - dir * Math.floor(dist / 2)));
+        await postControl('/swipe', { x1, y1: cy, x2, y2: cy, duration_ms: 220 });
+      }
+    } finally {
+      wheelBusy = false;
+    }
+  }, 120);
+}, { passive: false });
 
 setInterval(pollState, 350);
 pollState();
