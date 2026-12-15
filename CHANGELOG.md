@@ -2,6 +2,17 @@
 
 All notable changes to `phontrol` are documented in this file.
 
+## [0.10.1] - 2026-12-15
+
+### Fixed & Improved
+- **Pure-Rust AMFI Developer Mode Diagnostics (`src/ios/discovery.rs`, `src/ios/coredevice.rs`, `src/doctor.rs`, `src/cli.rs`):**
+  - Enabled `idevice`'s pure-Rust `amfi` client (zero new crates, zero Xcode required) to query iPhone Developer Mode status directly over USB lockdown.
+  - `phontrol devices --details` now reports `developer_mode` in JSON and flags `dev_mode=off` when disabled; `phontrol doctor` emits an explicit `ios_developer_mode` check with exact Settings instructions.
+  - `phontrol --platform ios screen` and `shot` now preserve and surface the real CoreDevice error (or crisp `ios_developer_mode_disabled` guidance) instead of falling through to a generic WDA `"device refused connection"` message.
+- **Cross-Platform CI & Windows Release Reliability (`src/main.rs`, `src/ios/sim.rs`, `.github/workflows/release.yml`):**
+  - Spawned an explicit 8 MiB main stack thread in `src/main.rs` to prevent 1 MiB stack overflows in debug builds on `x86_64-pc-windows-msvc`.
+  - Fixed Linux non-macOS clippy warnings in `src/ios/sim.rs` and switched the GitHub Release upload step in `release.yml` to `shell: bash` so Windows runners upload `phontrol-windows-x86_64.zip` cleanly.
+
 ## [0.10.0] - 2026-12-15
 
 ### Added — Pure-Rust iPhone, iOS Simulator & Windows Support
