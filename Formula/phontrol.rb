@@ -1,5 +1,5 @@
 class Phontrol < Formula
-  desc "Unattended, context-efficient Android & iOS phone control CLI for AI agents"
+  desc "Playwright for real phones — pure-Rust Android & iOS CLI for AI agents"
   homepage "https://github.com/tamler/phontrol"
   head "https://github.com/tamler/phontrol.git", branch: "main"
   license "Apache-2.0"

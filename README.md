@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="phontrol — Unattended Android phone control CLI for AI agents" width="100%">
+  <img src="assets/banner.svg" alt="phontrol — Playwright for real phones, built in pure Rust for AI agents" width="100%">
 </p>
 
 <p align="center">
@@ -7,19 +7,20 @@
   <a href="https://github.com/tamler/phontrol/releases"><img src="https://img.shields.io/github/v/release/tamler/phontrol?include_prereleases&label=release" alt="Release"></a>
   <img src="https://img.shields.io/badge/rust-1.88%2B-f97316.svg" alt="Rust 1.88+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="Apache-2.0 License"></a>
-  <img src="https://img.shields.io/badge/binary-~4MB%20%C2%B7%204ms-10b981.svg" alt="~4MB Single Binary">
+  <img src="https://img.shields.io/badge/1%20binary-Android%20%2B%20iPhone%20%2B%20Sim-10b981.svg" alt="Single Pure-Rust Binary">
 </p>
 
 <p align="center">
-  <b>Give your AI agents full, unattended control over Android phones, iPhones, and iOS Simulators — from one pure-Rust binary on macOS, Linux, and Windows.</b><br>
-  Built for Claude Code, Codex, Antigravity, Cursor, and shell scripts. Native ADB TCP wire protocol for Android, native pure-Rust CoreDevice/RemoteXPC/HID/WDA for iPhone (zero Xcode on iOS 27+), iOS Simulator support, direct calls/SMS/contacts, real mobile Chrome CDP bridge, live browser mirror, zero-token watchers, game dashcam, parallel fleets, and opt-in stdio MCP.
+  <b>Playwright for real phones — built in pure Rust for AI agents.</b><br>
+  Hand real Android phones, iPhones (iOS 27+ CoreDevice / WDA), and iOS Simulators to Claude Code, Codex, Antigravity, Cursor, or shell scripts from one standalone binary on macOS, Linux, and Windows — <b>no Python, no Appium, no Xcode, and no MCP token bloat</b>.<br>
+  <sub>Compact <code>[epoch.n]</code> UI trees &amp; delta diffs (~90% smaller agent context) · local OCR · direct SMS/calls/Chrome CDP · hardware-accelerated live H.264 mirror · zero-token watchers · parallel multi-phone fleets · opt-in stdio MCP.</sub>
 </p>
 
 ---
 
 ## Why Phontrol?
 
-Most phone-control tools either inject thousands of tokens of MCP tool definitions into every turn, or block unattended automation behind interactive approval popups. **Phontrol** is a single pure-Rust binary designed for **dedicated Android phones, iPhones, and iOS Simulators** used for app automation, game testing, social/video workflows, and device QA.
+Most phone-automation stacks force you to choose between heavy Appium/Python servers, bloated MCP schemas that burn thousands of tokens every turn, or brittle screenshot-only loops. **Phontrol** compiles Android's native ADB wire protocol and Apple's pure-Rust CoreDevice / `remoteAXService` / HID stack into **one fast Rust binary** so AI agents can drive real phones reliably for app automation, social/video workflows, game testing, and QA.
 
 | | **Phontrol (Pure Rust)** | Typical MCP Phone Servers | Human-in-the-Loop Gateways |
 | --- | :---: | :---: | :---: |
@@ -298,7 +299,7 @@ phontrol fleet exec -- shot ./shots/{serial}.png
 | **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Verified locally & in GitHub Actions CI (Android + iOS `usbmuxd` + Xcode Simulator + native Apple Vision OCR) |
 | **Ubuntu Linux (`x86_64`)** | Verified in GitHub Actions CI (Android + iOS `usbmuxd` + `tesseract` OCR fallback) |
 | **Windows (`x86_64-pc-windows-msvc`)** | Verified in GitHub Actions CI + `install.ps1` (Android `adb.exe` + iOS `usbmuxd` via Apple Devices/iTunes) |
-| **Android 11 & Android 15 (`arm64-v8a`) over USB-C** | Live-verified `doctor`, `devices --details`, `sms list --include-mms`, `digest --peek`, `screen -i`, `call status`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `net`, `battery`; 23 Rust test suites (both full & `--no-default-features`) |
+| **Android 11, 15 & 16 / Samsung One UI 8.0 (`arm64-v8a`) over USB-C** | Live-verified `doctor`, `devices --details`, `net status` (structured VPN), `sms list --include-mms`, `digest --peek`, `screen -i`, `shade open/close`, `mirror` (H.264 + `--json` readiness + `/privacy`), `call status`, `contacts list`, `tunnel list`, `fleet status`, `pixel`, `battery`; 24 Rust test suites (full & `--no-default-features`) |
 | **iOS Simulator (iOS 26.5 on Xcode 27.2)** | Live-verified `devices --details`, `doctor`, `status`, `screen --ocr-auto` (Apple Vision), `pixel`, `app list`, and `unsupported_on_ios` guards |
 | **Physical iPhone (iOS 27+ CoreDevice / iOS 17.4–26 WDA)** | Live-verified USB discovery, paired lockdown `battery`, `app list`, and pure-Rust AMFI `ios_developer_mode` diagnostics on iPhone 16 Pro Max (iOS 27.2.1); CoreDevice tunnel, `remoteAXService`, 24 MHz HID, `localOnly` pasteboard, and WDA XML parser unit-tested (Developer Mode required on-device for live CoreDevice UI/touch) |
 

@@ -1,6 +1,6 @@
 ---
 name: phontrol
-description: Control Android phones, iPhones (iOS 27+ CoreDevice & iOS 17–26 WDA), and macOS iOS Simulators from macOS, Linux, or Windows using the pure-Rust `phontrol` CLI for app automation, direct calls/SMS/contacts, real mobile Chrome CDP browsing, game testing, media uploads, live mirroring, watchers, and multi-phone fleets. Zero MCP overhead; use bash commands directly.
+description: Playwright for real phones — pure-Rust CLI handing Android phones, iPhones (iOS 27+ CoreDevice & iOS 17–26 WDA), and macOS iOS Simulators to AI agents on macOS, Linux, or Windows for app automation, direct calls/SMS/contacts, real mobile Chrome CDP browsing, game testing, media uploads, live H.264 mirroring, watchers, and multi-phone fleets with zero MCP token bloat.
 ---
 
 # Phontrol — Android & iOS Phone Control CLI
