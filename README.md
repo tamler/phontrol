@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="phontrol — Playwright for real phones, built in pure Rust for AI agents" width="100%">
+  <img src="assets/banner.svg" alt="phontrol — Give your AI agents a real phone (pure-Rust Android & iOS CLI)" width="100%">
 </p>
 
 <p align="center">
@@ -11,16 +11,16 @@
 </p>
 
 <p align="center">
-  <b>Playwright for real phones — built in pure Rust for AI agents.</b><br>
-  Hand real Android phones, iPhones (iOS 27+ CoreDevice / WDA), and iOS Simulators to Claude Code, Codex, Antigravity, Cursor, or shell scripts from one standalone binary on macOS, Linux, and Windows — <b>no Python, no Appium, no Xcode, and no MCP token bloat</b>.<br>
-  <sub>Compact <code>[epoch.n]</code> UI trees &amp; delta diffs (~90% smaller agent context) · local OCR · direct SMS/calls/Chrome CDP · hardware-accelerated live H.264 mirror · zero-token watchers · parallel multi-phone fleets · opt-in stdio MCP.</sub>
+  <b>Give your AI agents a real phone.</b><br>
+  One pure-Rust CLI that lets Claude Code, Codex, Antigravity, Cursor, or any agent <b>use any app</b> on real Android phones, iPhones (iOS 27+ CoreDevice / WDA), and iOS Simulators on macOS, Linux, and Windows — <b>lean on your context window</b> (~90% smaller than screenshot/MCP loops), with no Python, no Appium, no Xcode, and no MCP token bloat.<br>
+  <sub>Compact <code>[epoch.n]</code> UI trees &amp; delta diffs · local OCR · SMS/OTPs, calls &amp; contacts · real mobile Chrome CDP · live H.264 mirror · zero-token watchers · parallel multi-phone fleets · opt-in stdio MCP.</sub>
 </p>
 
 ---
 
 ## Why Phontrol?
 
-Most phone-automation stacks force you to choose between heavy Appium/Python servers, bloated MCP schemas that burn thousands of tokens every turn, or brittle screenshot-only loops. **Phontrol** compiles Android's native ADB wire protocol and Apple's pure-Rust CoreDevice / `remoteAXService` / HID stack into **one fast Rust binary** so AI agents can drive real phones reliably for app automation, social/video workflows, game testing, and QA.
+Most phone-control stacks either burn thousands of context tokens every turn on bloated MCP schemas and raw screenshots, or require heavy Appium/Python servers. **Phontrol** compiles Android's native ADB wire protocol and Apple's pure-Rust CoreDevice / `remoteAXService` / HID stack into **one fast Rust binary** so your AI agents can actually use real phones and apps — posting, messaging, capturing OTPs, browsing real mobile Chrome, testing games, and running multi-phone workflows while keeping your context window lean.
 
 | | **Phontrol (Pure Rust)** | Typical MCP Phone Servers | Human-in-the-Loop Gateways |
 | --- | :---: | :---: | :---: |

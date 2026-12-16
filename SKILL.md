@@ -1,6 +1,6 @@
 ---
 name: phontrol
-description: Playwright for real phones — pure-Rust CLI handing Android phones, iPhones (iOS 27+ CoreDevice & iOS 17–26 WDA), and macOS iOS Simulators to AI agents on macOS, Linux, or Windows for app automation, direct calls/SMS/contacts, real mobile Chrome CDP browsing, game testing, media uploads, live H.264 mirroring, watchers, and multi-phone fleets with zero MCP token bloat.
+description: Give your AI agents a real phone — pure-Rust CLI letting agents drive any app on Android phones, iPhones (iOS 27+ CoreDevice & iOS 17–26 WDA), and macOS iOS Simulators from macOS, Linux, or Windows while keeping the context window lean (~90% smaller than screenshot/MCP loops). Includes compact UI trees, delta diffs, local OCR, calls/SMS/OTPs/contacts, real mobile Chrome CDP, live H.264 mirroring, zero-token watchers, and multi-phone fleets.
 ---
 
 # Phontrol — Android & iOS Phone Control CLI

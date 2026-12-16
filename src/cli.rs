@@ -57,7 +57,7 @@ use crate::watch::{WatchSpec, diff_screenshots, inspect_pixel, run_watch};
 #[command(
     name = "phontrol",
     version,
-    about = "Playwright for real phones — pure-Rust Android & iOS CLI for AI agents (zero Appium, Python, or MCP bloat)."
+    about = "Give your AI agents a real phone — pure-Rust Android & iOS CLI to use any app while keeping context windows lean."
 )]
 pub struct Cli {
     /// Target device serial, iOS UDID, or local alias (or PHONTROL_SERIAL).

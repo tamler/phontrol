@@ -1,5 +1,5 @@
 class Phontrol < Formula
-  desc "Playwright for real phones — pure-Rust Android & iOS CLI for AI agents"
+  desc "Give your AI agents a real phone — lean pure-Rust Android & iOS CLI"
   homepage "https://github.com/tamler/phontrol"
   head "https://github.com/tamler/phontrol.git", branch: "main"
   license "Apache-2.0"
