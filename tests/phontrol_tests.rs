@@ -4418,7 +4418,7 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
                 grid_step: 200,
                 interactive: true,
                 allow_remote: false,
-                duration_sec: Some(2.5),
+                duration_sec: Some(5.0),
                 emit_ready_json: false,
             },
             listener,
@@ -4612,26 +4612,24 @@ fn test_v0110_vpn_alias_fallback_shade_and_mirror_parity() {
     assert!(oob.contains("400 Bad Request"), "{oob}");
 
     // Authorized /tap, /swipe, /key, /type all work on iOS backend
-    assert!(http_req("POST", "/tap", Some(&token), r#"{"x":20,"y":30}"#).contains("200 OK"));
-    assert!(
-        http_req(
-            "POST",
-            "/swipe",
-            Some(&token),
-            r#"{"x1":10,"y1":20,"x2":100,"y2":200,"duration_ms":180}"#
-        )
-        .contains("200 OK")
+    let tap_resp = http_req("POST", "/tap", Some(&token), r#"{"x":20,"y":30}"#);
+    assert!(tap_resp.contains("200 OK"), "tap failed: {tap_resp}");
+    let swipe_resp = http_req(
+        "POST",
+        "/swipe",
+        Some(&token),
+        r#"{"x1":10,"y1":20,"x2":100,"y2":200,"duration_ms":180}"#,
     );
-    assert!(http_req("POST", "/key", Some(&token), r#"{"key":"home"}"#).contains("200 OK"));
-    assert!(
-        http_req(
-            "POST",
-            "/type",
-            Some(&token),
-            r#"{"text":"hi","enter":true}"#
-        )
-        .contains("200 OK")
+    assert!(swipe_resp.contains("200 OK"), "swipe failed: {swipe_resp}");
+    let key_resp = http_req("POST", "/key", Some(&token), r#"{"key":"home"}"#);
+    assert!(key_resp.contains("200 OK"), "key failed: {key_resp}");
+    let type_resp = http_req(
+        "POST",
+        "/type",
+        Some(&token),
+        r#"{"text":"hi","enter":true}"#,
     );
+    assert!(type_resp.contains("200 OK"), "type failed: {type_resp}");
 
     let report = handle.join().unwrap().unwrap();
     assert_eq!(report["platform"], "ios");

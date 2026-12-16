@@ -1028,31 +1028,36 @@ impl IosDriver {
         match self.info.platform {
             DevicePlatform::IosSim => {
                 // Simulator shares the macOS host network stack; inspect active VPN via `scutil --nc list`.
-                let mut vpn_active = false;
-                let mut vpn_session: Option<String> = None;
                 #[cfg(target_os = "macos")]
-                if let Ok(out) = std::process::Command::new("scutil")
-                    .args(["--nc", "list"])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    && out.status.success()
-                {
-                    let raw = String::from_utf8_lossy(&out.stdout);
-                    for line in raw.lines() {
-                        if line.contains("(Connected)") {
-                            vpn_active = true;
-                            if let Some(q1) = line.find('"')
-                                && let Some(q2) = line[q1 + 1..].find('"')
-                            {
-                                let name = line[q1 + 1..q1 + 1 + q2].trim();
-                                if !name.is_empty() {
-                                    vpn_session = Some(name.to_string());
+                let (vpn_active, vpn_session) = {
+                    let mut active = false;
+                    let mut session: Option<String> = None;
+                    if let Ok(out) = std::process::Command::new("scutil")
+                        .args(["--nc", "list"])
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        && out.status.success()
+                    {
+                        let raw = String::from_utf8_lossy(&out.stdout);
+                        for line in raw.lines() {
+                            if line.contains("(Connected)") {
+                                active = true;
+                                if let Some(q1) = line.find('"')
+                                    && let Some(q2) = line[q1 + 1..].find('"')
+                                {
+                                    let name = line[q1 + 1..q1 + 1 + q2].trim();
+                                    if !name.is_empty() {
+                                        session = Some(name.to_string());
+                                    }
                                 }
+                                break;
                             }
-                            break;
                         }
                     }
-                }
+                    (active, session)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let (vpn_active, vpn_session): (bool, Option<String>) = (false, None);
                 Ok(json!({
                     "platform": "ios-sim",
                     "wifi_enabled": true,
